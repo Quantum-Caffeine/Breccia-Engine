@@ -150,6 +150,17 @@ usable GPU, use `--fast-cpu`. DeepSeek, GLM, Hy4 and Inkling 2 open the GPU by t
 - [VISION.md](docs/VISION.md): image input. [LORA.md](docs/LORA.md): LoRA adapters.
 - [ROADMAP.md](ROADMAP.md): what is planned. Ideas from users are welcome.
 
+## StrataMix P0 — cadrage matériel
+
+Cette tranche documente l'origine du fork, l'hôte cible, les versions, les modèles de test et les baselines disponibles.
+Elle ne change pas les kernels ni le comportement d'inférence.
+
+- [P0.1 — fork et provenance](docs/P0.1-fork-decision.md)
+- [P0.2 — matériel cible](docs/P0.2-target-hardware.md)
+- [P0.3 — versions](docs/P0.3-versions.md)
+- [P0.4 — modèles de test et parité](docs/P0.4-test-models.md)
+- [P0.5 — baseline mono-GPU](docs/P0.5-monogpu-baseline.md)
+
 ## Development
 
 ```bash
