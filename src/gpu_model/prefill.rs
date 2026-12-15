@@ -793,6 +793,8 @@ impl GpuModel<'_> {
         // STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
         let hc_step = c.hc_n > 0 && std::env::var("STRATA_MTP_FILL_STEP").is_ok_and(|v| v == "1");
         let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && !hc_step);
+        let p1_trace = crate::trace::on();
+        let p1_part_layers = self.layers.len() + usize::from(mtp.is_some());
         // STRATA_NAN_TRACE[=N]: from position N (default 0), one line per layer with the largest magnitude of each intermediate buffer, and the first
         // row of one holding a non-finite value. Each probe waits for the GPU: diagnostic runs only.
         let trace = std::env::var("STRATA_NAN_TRACE").is_ok_and(|v| self.pos >= v.parse::<usize>().unwrap_or(0));
@@ -850,6 +852,13 @@ impl GpuModel<'_> {
             })
         };
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
+            let (trace_pre, trace_start) = if p1_trace {
+                let s = std::time::Instant::now();
+                g.sync()?;
+                (s.elapsed(), Some(std::time::Instant::now()))
+            } else {
+                (std::time::Duration::ZERO, None)
+            };
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
             let rot = |src: u64, n: usize, perm: u64, t: usize| -> anyhow::Result<u64> {
@@ -1082,7 +1091,18 @@ impl GpuModel<'_> {
                     pp.mark(&**g, pf_prof::ATTN_PROJ)?;
                     // The draft head's prompt rows only fill its KV: nothing reads its attention, FFN or output
                     // rows (row 0 of `x` took the last hidden state above). STRATA_MTP_FILL_FULL=1 runs them (A/B).
-                    if il == c.n_layer && qsa.is_none() && !*MTP_FILL_FULL { g.kick()?; continue; }
+                    if il == c.n_layer && qsa.is_none() && !*MTP_FILL_FULL {
+                        g.kick()?;
+                        if let Some(t0) = trace_start {
+                            let cpu = t0.elapsed();
+                            let s = std::time::Instant::now();
+                            g.sync()?;
+                            let post = s.elapsed();
+                            crate::trace::layer("prefill", self.first, p1_part_layers, il, p1_part_layers, t,
+                                cpu + post, trace_pre + post, trace_pre + cpu + post, g.as_ref());
+                        }
+                        continue;
+                    }
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
                     // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
                     // the mask path as the default A/B side).
@@ -1529,6 +1549,14 @@ impl GpuModel<'_> {
                 }
             }
             g.kick()?;
+            if let Some(t0) = trace_start {
+                let cpu = t0.elapsed();
+                let s = std::time::Instant::now();
+                g.sync()?;
+                let post = s.elapsed();
+                crate::trace::layer("prefill", self.first, p1_part_layers, il, p1_part_layers, t,
+                    cpu + post, trace_pre + post, trace_pre + cpu + post, g.as_ref());
+            }
         }
         if let Some((timer, cpu_time)) = pending_timing {
             self.cpu_frac = adjust_cpu_frac(self.cpu_frac, cpu_time, timer.elapsed()?);

@@ -1,0 +1,2 @@
+# P1.2 benchmark script must stay LF so dash/POSIX sh can parse it on Windows checkouts too.
+bench/run.sh text eol=lf

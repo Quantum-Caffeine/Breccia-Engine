@@ -2288,9 +2288,13 @@ impl<'a> GpuModel<'a> {
         let id: Vec<_> = self.rows.iter().map(|&(sl, p)| (sl, gq_min(p, 1) == 0)).collect();
         let n = self.row_keys.len() as u64;
         let key = 1 << 63 | *self.row_keys.entry(id).or_insert(n);
-        if !self.lora_host { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
+        let t0 = std::time::Instant::now();
+        if !self.lora_host && !crate::trace::on() { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
         if self.next.is_none() { return Ok(()); }
+        let ts = std::time::Instant::now();
         self.gpu.sync()?;
+        let sync = ts.elapsed();
+        let t1 = std::time::Instant::now();
         self.finish(nt, 0, None)?;
         // As in `pass`: every hyper-connection stream of the residual, and the PLE input.
         let c = &self.m.cfg;
@@ -2299,6 +2303,9 @@ impl<'a> GpuModel<'a> {
         let nx = self.next.as_deref_mut().unwrap();
         nx.gpu.put(&xs, &nx.x, 0)?;
         if !pe.is_empty() { nx.gpu.put(&pe, &nx.bufs["emb"], 0)?; }
+        if crate::trace::on() {
+            crate::trace::split("decode", self.first, self.layers.len(), nt, t1 - t0, sync, t1.elapsed(), self.gpu.as_ref());
+        }
         nx.rows_pass(rows, pos)
     }
 
@@ -2623,7 +2630,9 @@ impl<'a> GpuModel<'a> {
         let t0 = std::time::Instant::now();
         self.run(nt)?;
         if self.next.is_none() { return Ok(()); }
+        let ts = std::time::Instant::now();
         self.gpu.sync()?;
+        let sync = ts.elapsed();
         let t1 = std::time::Instant::now();
         self.finish(nt, gq_min(self.pos, nt), None)?;
         let c = &self.m.cfg;
@@ -2639,8 +2648,12 @@ impl<'a> GpuModel<'a> {
         nx.mrope = self.mrope;
         if self.mrope { nx.gpu.put(&self.gpu.get::<i32>(&self.mrope_buf, 0, 8)?, &nx.mrope_buf, 0)?; }
         nx.gpu.put(&(0..nt).flat_map(|t| [(nx.pos + t) as i32 + nx.rope_offset, seq as i32]).collect::<Vec<_>>(), &nx.rope_buf, 0)?;
+        let t2 = std::time::Instant::now();
         self.split_time.0 += t1 - t0;
-        self.split_time.1 += t1.elapsed();
+        self.split_time.1 += t2 - t1;
+        if crate::trace::on() {
+            crate::trace::split("decode", self.first, self.layers.len(), nt, t1 - t0, sync, t2 - t1, self.gpu.as_ref());
+        }
         nx.pass(nt)
     }
 
@@ -3429,7 +3442,7 @@ impl<'a> GpuModel<'a> {
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
         let gq = gq_min(self.pos, nt);
-        if !self.lora_host {
+        if !self.lora_host && !crate::trace::on() {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 } | (self.windowed(self.cur) as u64) << 2;
             self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48, &mut || self.forward(nt, gq, None))
@@ -3442,6 +3455,7 @@ impl<'a> GpuModel<'a> {
         // A resume keeps the marks of layers that already ran; a fresh forward starts clean.
         if from.is_none() { self.lora_applied.borrow_mut().clear(); }
         let c = &self.m.cfg;
+        let trace_layers = crate::trace::on();
         let (g, eps, ne, step) = (&self.gpu, c.eps, c.n_embd, self.step_buf.addr());
         let p = |n: &str| self.bufs[n].addr();
         let x = self.x.addr();
@@ -3457,6 +3471,13 @@ impl<'a> GpuModel<'a> {
         };
         for (i, l) in self.layers.iter().enumerate().skip(from.map_or(0, |il| il - self.first)) {
             let il = self.first + i;
+            let (trace_pre, trace_start) = if trace_layers {
+                let s = std::time::Instant::now();
+                g.sync()?;
+                (s.elapsed(), Some(std::time::Instant::now()))
+            } else {
+                (Duration::ZERO, None)
+            };
             if from != Some(il) {
                 if let Some(eg) = self.mtp.as_ref().and_then(|h| h.eagle.as_ref()) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
@@ -3491,6 +3512,14 @@ impl<'a> GpuModel<'a> {
                         Ok(())
                     })?;
                 }
+            }
+            if let Some(t0) = trace_start {
+                let cpu = t0.elapsed();
+                let s = std::time::Instant::now();
+                g.sync()?;
+                let post = s.elapsed();
+                crate::trace::layer("decode", self.first, self.layers.len(), il, self.layers.len(), nt,
+                    cpu + post, trace_pre + post, trace_pre + cpu + post, g.as_ref());
             }
         }
         flush()?;

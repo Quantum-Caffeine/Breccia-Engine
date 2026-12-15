@@ -2055,6 +2055,10 @@ enum Cmd {
         reps: usize,
         #[arg(long, value_parser = json_out_path)]
         json_out: Option<PathBuf>,
+        /// Also write the opt-in per-layer/device trace as `strata.trace.v1` JSON (overrides `STRATA_TRACE_JSON`).
+        /// Traced layers synchronize around every layer, so their timings are diagnostic, not throughput.
+        #[arg(long, value_parser = json_out_path)]
+        trace_json: Option<PathBuf>,
         /// Prefill this text file instead of the built-in paragraph (repeated when shorter than `--pp`). The built-in
         /// prose routes few experts; a real prompt shows what a first request costs.
         #[arg(long)]
@@ -2608,7 +2612,12 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             println!("\nPPL = {:.4} over {n_chunk} chunks of {n} tokens ({count} scored)", (nll / count as f64).exp());
             if let Some(run) = &mut r { run.finish()?; }
         }
-        Cmd::Bench { model, pp, tg, reps, json_out, prompt_file, mut engine } => {
+        Cmd::Bench { model, pp, tg, reps, json_out, trace_json, prompt_file, mut engine } => {
+            if let Some(path) = trace_json {
+                let path = path.to_string_lossy().into_owned();
+                rusting_strata::trace::set_path(Some(&path));
+            }
+            let trace_on = rusting_strata::trace::on();
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             if let Some(f) = &prompt_file {
                 let text = std::fs::read_to_string(f).with_context(|| format!("--prompt-file {}", f.display()))?;
@@ -2648,6 +2657,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         say!("gpu: {} MiB in the weight budget ({slots} expert slots), {} MiB of it left", bytes >> 20,
                             rusting_strata::deepseek::mat::budget_left() >> 20);
                     }
+                    if r.is_ok() {
+                        if let Some(path) = rusting_strata::trace::path() {
+                            rusting_strata::trace::write_to(Path::new(&path))?;
+                        }
+                    }
                     return r;
                 }
             }
@@ -2659,11 +2673,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             for n in pp {
                 let ids = prose(&tok, n)?;
                 let (mut p, mut d) = (Vec::new(), Vec::new());
-                for _ in 0..reps {
+                for rep in 0..reps {
                     r.reset()?;
+                    if trace_on { rusting_strata::trace::context(Some(n), Some(rep), Some("prefill")); }
                     let t = Instant::now();
                     let l = r.prefill(&ids)?;
                     p.push(n as f64 / t.elapsed().as_secs_f64());
+                    if trace_on { rusting_strata::trace::context(Some(n), Some(rep), Some("decode")); }
                     let t = Instant::now();
                     let k = decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0.len();
                     d.push(k as f64 / t.elapsed().as_secs_f64());
@@ -2680,7 +2696,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 } else { 0.0 };
                 results.push(BenchResult { pp: n, prefill, decode: decode_stat, bytes_per_token: eb, decode_median: mid });
             }
+            if trace_on { rusting_strata::trace::context(None, None, None); }
             r.finish()?;
+            if let Some(path) = rusting_strata::trace::path() {
+                rusting_strata::trace::write_to(Path::new(&path))?;
+            }
             // After `finish()`: the expert counters are final, and the record cannot reorder `save_profile()`.
             if let Some(path) = json_out {
                 let device: &[usize] = if r.backend_name() == "cpu" { &[] } else { &engine.device };
@@ -2701,6 +2721,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 // The arch-specific benchners print this; putting it in the JSON too gives tools one reliable source.
                 let drafts = if let Runner::Gpu(g) = &r { g.drafts } else { (0, 0) };
                 record["drafts"] = json!({"made": drafts.0, "accepted": drafts.1});
+                if let Some(trace) = rusting_strata::trace::path() {
+                    record["trace"] = json!({"schema": "strata.trace.v1", "path": trace});
+                }
                 let mut line = serde_json::to_string(&record)?;
                 line.push('\n');
                 std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
