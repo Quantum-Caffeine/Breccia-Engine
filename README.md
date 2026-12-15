@@ -175,6 +175,14 @@ CUDA+CUDA et HIP restent non mesurés (un seul GPU NVIDIA, runtime HIP absent).
 - [P1.5 — test `logits_parity` et seuil](docs/P1.5-logits-parity.md)
 - Script de bench : [`bench/run.sh`](bench/run.sh)
 
+## StrataMix P2 — fondation backend-générique
+
+Cette tranche introduit `DeviceSpec { index, backend }`, la syntaxe `--device 0:hip,1:cuda`, un registre de runtimes
+par device et la validation associée. Le split HIP et le transport par mémoire hôte restent en P3 ; aucune mesure
+matérielle mixte n'est disponible.
+
+- [P2 — DeviceSpec et compatibilité backend](docs/P2-device-spec.md)
+
 ## Development
 
 ```bash

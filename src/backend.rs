@@ -63,21 +63,145 @@ unsafe impl Plain for u64 {}
 
 /// Device memory, recorded graphs and kernel ops. Host copies are synchronous; device work runs in queue order.
 /// Pointer arguments are device addresses; strides are in floats unless named otherwise.
-/// The backend `kind` ("cuda", "vulkan" or "hip") on GPU `device`; with no kind, CUDA if it loads, else Vulkan.
-/// Refuses a `--device` list with several indices on the HIP backend: `hip::Gpu` opens one device per process
-/// (`hipSetDevice` is per-thread, so every thread that calls into a `Gpu` reselects its card), so a split over two
-/// cards would run both layers on the first one.
-pub fn check_devices(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<()> {
-    if kind == Some("hip") && devices.len() > 1 {
-        anyhow::bail!("the hip backend runs one device: --device {} needs cuda or vulkan", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","));
+/// A GPU backend name. The CLI spells these `cuda`, `vulkan` and `hip`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BackendKind { Cuda, Vulkan, Hip }
+
+impl BackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self { BackendKind::Cuda => "cuda", BackendKind::Vulkan => "vulkan", BackendKind::Hip => "hip" }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cuda" => Some(BackendKind::Cuda),
+            "vulkan" => Some(BackendKind::Vulkan),
+            "hip" => Some(BackendKind::Hip),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for BackendKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.as_str()) }
+}
+
+/// One `--device` entry: a GPU index and an optional backend for that device (`0`, `0:hip`, `1:cuda`).
+/// A bare index inherits the run's `--backend` (or the default CUDA-then-Vulkan fallback).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceSpec {
+    pub index: usize,
+    pub backend: Option<BackendKind>,
+}
+
+impl DeviceSpec {
+    pub fn bare(index: usize) -> Self { DeviceSpec { index, backend: None } }
+    pub fn new(index: usize, backend: Option<BackendKind>) -> Self { DeviceSpec { index, backend } }
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        if s.is_empty() { return Err("device entry is empty: expected INDEX[:BACKEND]".into()); }
+        let (index, kind) = match s.split_once(':') {
+            Some((i, k)) => {
+                let k = k.trim();
+                if k.is_empty() { return Err(format!("`{s}`: missing backend after `:` (cuda, vulkan or hip)")); }
+                let kind = BackendKind::parse(k).ok_or_else(|| format!("`{s}`: unknown backend `{k}` (cuda, vulkan or hip)"))?;
+                (i.trim(), Some(kind))
+            }
+            None => (s, None),
+        };
+        if index.is_empty() { return Err(format!("`{s}`: missing GPU index")); }
+        let index: usize = index.parse().map_err(|_| format!("`{s}`: GPU index must be a non-negative integer"))?;
+        Ok(DeviceSpec { index, backend: kind })
+    }
+    /// Parses a comma-separated list, keeping order (and duplicates, which the DeepSeek paths accept).
+    pub fn parse_list(s: &str) -> anyhow::Result<Vec<DeviceSpec>> {
+        if s.trim().is_empty() { anyhow::bail!("device list is empty: expected INDEX[:BACKEND] entries separated by commas, such as 0,1 or 0:hip,1:cuda"); }
+        s.split(',').map(|e| DeviceSpec::parse(e).map_err(anyhow::Error::msg)).collect()
+    }
+    /// This device's backend, with the run's `--backend` as fallback. `None` is the CUDA-then-Vulkan fallback.
+    pub fn resolve(&self, default_backend: Option<&str>) -> anyhow::Result<Option<BackendKind>> {
+        if let Some(kind) = self.backend { return Ok(Some(kind)); }
+        match default_backend {
+            Some(k) => BackendKind::parse(k).map(Some).ok_or_else(|| anyhow::anyhow!("unknown backend {k:?} (cuda, vulkan or hip)")),
+            None => Ok(None),
+        }
+    }
+}
+
+impl std::fmt::Display for DeviceSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.backend {
+            Some(k) => write!(f, "{}:{k}", self.index),
+            None => write!(f, "{}", self.index),
+        }
+    }
+}
+
+impl std::str::FromStr for DeviceSpec {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> { DeviceSpec::parse(s) }
+}
+
+/// Resolves every device's backend: rejects an empty list or an unknown `--backend`, and lets an explicit `:kind`
+/// win over `--backend`. [`validate_specs`] adds the runtime limits of the current phase.
+pub fn resolve_specs(specs: &[DeviceSpec], default_backend: Option<&str>) -> anyhow::Result<Vec<Option<BackendKind>>> {
+    anyhow::ensure!(!specs.is_empty(), "at least one device is required (such as 0)");
+    if let Some(k) = default_backend {
+        anyhow::ensure!(BackendKind::parse(k).is_some(), "unknown backend {k:?} (cuda, vulkan or hip)");
+    }
+    let kinds: Vec<_> = specs.iter().map(|s| s.resolve(default_backend)).collect::<anyhow::Result<_>>()?;
+    Ok(kinds)
+}
+
+/// Validates a device list against the rules above without opening any device.
+pub fn validate_specs(specs: &[DeviceSpec], default_backend: Option<&str>) -> anyhow::Result<()> {
+    let kinds = resolve_specs(specs, default_backend)?;
+    if specs.len() > 1 && kinds.iter().any(|k| *k == Some(BackendKind::Hip)) {
+        anyhow::bail!("the hip backend runs one device: --device {} needs cuda or vulkan", specs.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","));
     }
     Ok(())
 }
 
+/// Refuses a `--device` list with several indices on the HIP backend: `hip::Gpu` opens one device per process
+/// (`hipSetDevice` is per-thread, so every thread that calls into a `Gpu` reselects its card), so a split over two
+/// cards would run both layers on the first one.
+pub fn check_devices(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<()> {
+    let specs: Vec<_> = devices.iter().map(|&d| DeviceSpec::bare(d)).collect();
+    validate_specs(&specs, kind)
+}
+
+/// An opened device and the spec it came from.
+pub struct DeviceRuntime {
+    pub spec: DeviceSpec,
+    pub backend: Box<dyn Backend>,
+}
+
+/// One opened runtime per `--device` entry, in command-line order.
+pub struct RuntimeRegistry {
+    runtimes: Vec<DeviceRuntime>,
+}
+
+impl RuntimeRegistry {
+    pub fn open(default_backend: Option<&str>, specs: &[DeviceSpec]) -> anyhow::Result<Self> {
+        validate_specs(specs, default_backend)?;
+        let kinds = resolve_specs(specs, default_backend)?;
+        let mut runtimes = Vec::with_capacity(specs.len());
+        for (spec, kind) in specs.iter().zip(kinds) {
+            let backend = open(kind.map(BackendKind::as_str), spec.index)?;
+            runtimes.push(DeviceRuntime { spec: spec.clone(), backend });
+        }
+        Ok(RuntimeRegistry { runtimes })
+    }
+    pub fn len(&self) -> usize { self.runtimes.len() }
+    pub fn is_empty(&self) -> bool { self.runtimes.is_empty() }
+    pub fn iter(&self) -> impl Iterator<Item = &DeviceRuntime> { self.runtimes.iter() }
+    pub fn backends(&self) -> impl Iterator<Item = &dyn Backend> { self.runtimes.iter().map(|r| r.backend.as_ref()) }
+    pub fn into_backends(self) -> Vec<Box<dyn Backend>> { self.runtimes.into_iter().map(|r| r.backend).collect() }
+}
+
 /// Opens every device of a `--device` list, after the check above. Callers open a list through this, not one device at a time.
 pub fn open_all(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<Vec<Box<dyn Backend>>> {
-    check_devices(kind, devices)?;
-    devices.iter().map(|&d| open(kind, d)).collect()
+    let specs: Vec<_> = devices.iter().map(|&d| DeviceSpec::bare(d)).collect();
+    Ok(RuntimeRegistry::open(kind, &specs)?.into_backends())
 }
 
 pub fn open(kind: Option<&str>, device: usize) -> anyhow::Result<Box<dyn Backend>> {
@@ -872,7 +996,80 @@ impl<'a> dyn Backend + 'a {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_devices, check_margin, device_order};
+    use super::{BackendKind, DeviceSpec, RuntimeRegistry, check_devices, check_margin, device_order, resolve_specs, validate_specs};
+
+    #[test]
+    fn device_specs_parse_bare_explicit_and_mixed_entries() {
+        assert_eq!(DeviceSpec::parse_list("0").unwrap(), vec![DeviceSpec::bare(0)]);
+        assert_eq!(DeviceSpec::parse_list("0,1").unwrap(), vec![DeviceSpec::bare(0), DeviceSpec::bare(1)]);
+        assert_eq!(DeviceSpec::parse_list("0:hip").unwrap(), vec![DeviceSpec::new(0, Some(BackendKind::Hip))]);
+        assert_eq!(DeviceSpec::parse_list(" 1 : CUDA ").unwrap(), vec![DeviceSpec::new(1, Some(BackendKind::Cuda))]);
+        assert_eq!(
+            DeviceSpec::parse_list("0:hip,1:cuda").unwrap(),
+            vec![DeviceSpec::new(0, Some(BackendKind::Hip)), DeviceSpec::new(1, Some(BackendKind::Cuda))],
+        );
+        assert_eq!(DeviceSpec::parse_list("0,1:vulkan").unwrap(), vec![DeviceSpec::bare(0), DeviceSpec::new(1, Some(BackendKind::Vulkan))]);
+        // Duplicates and order are kept: the DeepSeek paths open `0,0` twice.
+        assert_eq!(DeviceSpec::parse_list("0,0").unwrap(), vec![DeviceSpec::bare(0), DeviceSpec::bare(0)]);
+        // Display round-trips both spellings.
+        for s in ["0", "0:hip", "1:cuda", "2:vulkan"] {
+            assert_eq!(DeviceSpec::parse(s).unwrap().to_string(), s);
+            assert_eq!(s.parse::<DeviceSpec>().unwrap(), DeviceSpec::parse(s).unwrap());
+        }
+    }
+
+    #[test]
+    fn device_specs_reject_bad_entries() {
+        for bad in ["", " ", "0,x", "0:rocm", "0:", ":hip", "x:hip", "-1", "0:hip,", ",0", "0:hip,,1", "0:cuda:extra", "18446744073709551616"] {
+            assert!(DeviceSpec::parse_list(bad).is_err(), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn device_specs_resolve_the_default_and_explicit_backends() {
+        // A bare entry inherits --backend, or stays None (CUDA then Vulkan) when --backend is unset.
+        assert_eq!(resolve_specs(&[DeviceSpec::bare(0)], None).unwrap(), vec![None]);
+        assert_eq!(resolve_specs(&[DeviceSpec::bare(0), DeviceSpec::bare(1)], Some("vulkan")).unwrap(), vec![Some(BackendKind::Vulkan); 2]);
+        assert_eq!(resolve_specs(&[DeviceSpec::bare(0)], Some("HIP")).unwrap(), vec![Some(BackendKind::Hip)]);
+        // An explicit backend wins over --backend, entry by entry.
+        let mixed = DeviceSpec::parse_list("0:hip,1,2:vulkan").unwrap();
+        assert_eq!(
+            resolve_specs(&mixed, Some("cuda")).unwrap(),
+            vec![Some(BackendKind::Hip), Some(BackendKind::Cuda), Some(BackendKind::Vulkan)],
+        );
+        // An unknown default is refused even when every entry names its own backend.
+        assert!(resolve_specs(&[DeviceSpec::new(0, Some(BackendKind::Cuda))], Some("rocm")).is_err());
+        assert!(resolve_specs(&[], None).is_err());
+    }
+
+    #[test]
+    fn device_specs_validate_the_hip_single_device_limit() {
+        let specs = |s: &str| DeviceSpec::parse_list(s).unwrap();
+        // HIP is single-device until P3, whether it comes from --backend or from `:hip`.
+        assert!(validate_specs(&specs("0:hip"), None).is_ok());
+        assert!(validate_specs(&specs("0,1"), Some("hip")).is_err());
+        assert!(validate_specs(&specs("0:hip,1:cuda"), None).is_err());
+        assert!(validate_specs(&specs("0:cuda,1:hip"), None).is_err());
+        // Multi-device CUDA, Vulkan and a CUDA+Vulkan mix stay accepted.
+        assert!(validate_specs(&specs("0,1"), Some("cuda")).is_ok());
+        assert!(validate_specs(&specs("0:cuda,1:cuda"), None).is_ok());
+        assert!(validate_specs(&specs("0:cuda,1:vulkan"), None).is_ok());
+        // The bare-index wrapper keeps the old call shape.
+        assert!(check_devices(Some("hip"), &[0, 1]).is_err());
+        assert!(check_devices(Some("hip"), &[0]).is_ok());
+    }
+
+    #[test]
+    fn runtime_registry_validates_before_opening_any_device() {
+        let specs = |s: &str| DeviceSpec::parse_list(s).unwrap();
+        // These all fail in resolve_specs, before any driver call: no GPU is needed to run this test.
+        assert!(RuntimeRegistry::open(None, &specs("0:hip,1:cuda")).is_err());
+        assert!(RuntimeRegistry::open(Some("hip"), &specs("0,1")).is_err());
+        assert!(RuntimeRegistry::open(Some("bogus"), &specs("0")).is_err());
+        assert!(RuntimeRegistry::open(None, &[]).is_err());
+        let err = RuntimeRegistry::open(Some("hip"), &specs("0,1")).err().unwrap().to_string();
+        assert!(err.contains("hip") && err.contains("0,1"), "unexpected error: {err}");
+    }
 
     /// Issue 340: 22 MiB with 751 MiB free under a 768 MiB margin passes; past half the margin it is refused.
     #[test]

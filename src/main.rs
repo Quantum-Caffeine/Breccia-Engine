@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicUsize;
 use rusting_strata::{detail, say, term};
 use rusting_strata::model::{Model, State};
-use rusting_strata::{backend, gpu_model::GpuModel};
+use rusting_strata::{backend, backend::DeviceSpec, gpu_model::GpuModel};
 use rusting_strata::{config::ModelConfig, gguf::Gguf, hf, ops, ops::Sampler, quant::GgmlType, serve, tokenizer::Tokenizer};
 use rusting_strata::chat::{Hold, Msg, Template, Think};
 use rusting_strata::vision::{self, VisionProjector};
@@ -253,10 +253,10 @@ struct Engine {
     /// GPU backend: cuda, vulkan or hip [default: cuda if it loads, else vulkan].
     #[arg(long)]
     backend: Option<String>,
-    /// GPU index, or several separated by commas (such as 0,1) to split the layers over those GPUs in proportion to
-    /// their free VRAM.
+    /// GPU index(es), optionally with a backend per device (`0`, `0,1`, `0:hip`, `0:hip,1:cuda`), to split the layers
+    /// over those GPUs in proportion to their free VRAM. A bare index inherits `--backend`.
     #[arg(long, default_value = "0", value_delimiter = ',')]
-    device: Vec<usize>,
+    device: Vec<DeviceSpec>,
     /// Share of the layers per device of a `--device 0,1` split, in `--device` order (such as 30,70 to give a card
     /// on a slow PCIe link fewer layers) [default: in proportion to free VRAM].
     #[arg(long)]
@@ -636,6 +636,19 @@ fn parse_host_share(value: &str) -> Result<i32, String> {
 }
 
 impl Engine {
+    fn device_indices(&self) -> Vec<usize> { self.device.iter().map(|d| d.index).collect() }
+
+    fn is_default_device(&self) -> bool {
+        matches!(self.device.as_slice(), [DeviceSpec { index: 0, backend: None }])
+    }
+
+    fn device_list(&self) -> String { self.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",") }
+
+    /// The backend for the first `--device`: its explicit `:kind`, else `--backend`.
+    fn first_device_backend(&self) -> Option<String> {
+        self.device.first().and_then(|d| d.backend).map(|k| k.as_str().to_string()).or_else(|| self.backend.clone())
+    }
+
     fn status_options(&self) -> anyhow::Result<(Duration, bool, bool)> {
         let interval = configured_status_interval(self.status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), self.pretty)?;
         Ok((interval, self.pretty, self.graph))
@@ -695,8 +708,8 @@ impl Engine {
         if self.gpu {
             // The vision encoder's GPU is the first `--device`, and keeps that device's margin free: it opens its own
             // backend instance, which nothing else sets the margin on.
-            let mb = if self.margin_given() { vram_margins(&self.vram_margin, &self.device)? } else { vec![0] };
-            vision::use_gpu(self.backend.clone(), self.device.first().copied().unwrap_or(0), mb.first().copied().unwrap_or(0) << 20);
+            let mb = if self.margin_given() { vram_margins(&self.vram_margin, &self.device_indices())? } else { vec![0] };
+            vision::use_gpu(self.first_device_backend(), self.device.first().map_or(0, |d| d.index), mb.first().copied().unwrap_or(0) << 20);
         }
         Ok(())
     }
@@ -709,7 +722,7 @@ impl Engine {
         if let Some(b) = &self.backend { unsafe { std::env::set_var("STRATA_DS_BACKEND", b) } }
         // An explicit `--device 0` is kept too: DeepSeek runs on every CUDA device when the flag is absent.
         let given = std::env::args().any(|a| a == "--device" || a.starts_with("--device="));
-        if self.device != [0] || given { unsafe { std::env::set_var("STRATA_DS_DEVICES", self.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) } }
+        if !self.is_default_device() || given { unsafe { std::env::set_var("STRATA_DS_DEVICES", self.device_list()) } }
         if self.fixed_experts { unsafe { std::env::set_var("STRATA_FIXED_EXPERTS", "1") } }  // Hy4: every expert on the GPU
         // `--k`/`--v` must take effect even when `--kv` is left at its f16 default; otherwise an Inkling 2
         // mixed layout silently degrades to plain f16.
@@ -734,7 +747,7 @@ impl Engine {
     /// time).
     fn own_margin(&self) -> anyhow::Result<()> {
         rusting_strata::backend::set_margin_floor(self.margin_given());
-        let mb = if self.margin_given() { vram_margins(&self.vram_margin, &self.device)? } else { vec![] };
+        let mb = if self.margin_given() { vram_margins(&self.vram_margin, &self.device_indices())? } else { vec![] };
         rusting_strata::deepseek::mat::dev_set_margin_mb(&mb);
         rusting_strata::cpu_worker::set_tail_skip(self.tail_skip);
         Ok(())
@@ -751,7 +764,7 @@ impl Engine {
         if !self.margin_given() {
             // Inkling 2 and GigaChat 4 always sized their pool and budget with the 512 MB default; the others had none.
             if rusting_strata::inkling2::is_arch(arch) || arch == rusting_strata::gigachat4::ARCH {
-                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
+                if let Ok(mb) = vram_margins(&self.margin_spec(), &self.device_indices()) { rusting_strata::deepseek::mat::dev_set_margin_mb(&mb); }
             }
             return;
         }
@@ -774,8 +787,9 @@ impl Engine {
         if !rusting_strata::config::OWN_ARCHS.contains(&arch.as_str()) { return; }
         // Like `runner`, look up the file under the backend that really opened: with no --backend, CUDA may fall
         // back to Vulkan, and `calibrate` writes the file under that name.
-        let Some(&d) = self.device.first() else { return };
-        let Ok(b) = backend::open(self.backend.as_deref(), d) else { return };
+        let Some(first) = self.device.first() else { return };
+        let kind = first.backend.map(|k| k.as_str()).or(self.backend.as_deref());
+        let Ok(b) = backend::open(kind, first.index) else { return };
         let path = calibration_path(model, b.name(), &self.device);
         let Ok(bytes) = std::fs::read(&path) else { return };
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return };
@@ -816,16 +830,18 @@ impl Engine {
             e.parallel = n;
         }
         if !v["device"].is_null() {
-            // As `--device` takes it: `0` or `0,1`.
-            e.device = v["device"].as_str().and_then(|s| s.split(',').map(|d| d.trim().parse().ok()).collect::<Option<Vec<usize>>>())
-                .context("device must be GPU indexes separated by commas, such as 0 or 0,1")?;
+            // As `--device` takes it: `0`, `0,1` or `0:hip,1:cuda`.
+            let s = v["device"].as_str().context("device must be GPU indexes separated by commas, optionally with a backend (0:hip,1:cuda), such as 0 or 0,1")?;
+            e.device = DeviceSpec::parse_list(s)?;
+            backend::validate_specs(&e.device, e.backend.as_deref())?;
         }
         // After `device`: a per-device margin is checked against the devices this load will use, whether it came from
         // this request or was carried over from an earlier one; a carried `--split` is checked against the new count.
-        if let Some(spec) = load_margin(&v["vram_margin"], &e.device)? {
+        let indices = e.device_indices();
+        if let Some(spec) = load_margin(&v["vram_margin"], &indices)? {
             e.vram_margin = spec;
         } else if !v["device"].is_null() && e.margin_given() {
-            vram_margins(&e.vram_margin, &e.device)?;
+            vram_margins(&e.vram_margin, &indices)?;
         }
         if !v["device"].is_null() { let _ = split_arg(e.split.as_deref(), e.device.len())?; }
         if !v["kv"].is_null() {
@@ -876,14 +892,14 @@ impl Engine {
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;  // read by Gpu::new and Vk::new
-        let open = || backend::open_all(self.backend.as_deref(), &self.device);
+        let open = || backend::RuntimeRegistry::open(self.backend.as_deref(), &self.device);
         let bk = match self.gpu.then(open).transpose() {
             Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
             r => r?,
         };
-        let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
+        let path = calibration_path(model, bk.as_ref().and_then(|r| r.backends().next()).map_or("cuda", |b| b.name()), &self.device);
         let mut v = read_calibration(model, &path, true);
-        if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
+        if let Some(gpu) = bk.as_ref().and_then(|r| r.backends().next()).map(|b| b.device()).filter(|gpu| !calibration_fits(&v, gpu)) {
             say!("warning: {} was measured on {}, not on {gpu}: ignored", path.display(), v["gpu"]);
             v = serde_json::Value::Null;
         }
@@ -974,9 +990,9 @@ impl Engine {
                 }
             }
         }
-        for b in &bk { b.preflight(&types, false)?; }
+        for b in bk.backends() { b.preflight(&types, false)?; }
         rusting_strata::backend::set_margin_floor(self.margin_given());
-        let margins = vram_margins(&self.margin_spec(), &self.device)?.into_iter().map(|mb| mb << 20).collect::<Vec<_>>();
+        let margins = vram_margins(&self.margin_spec(), &self.device_indices())?.into_iter().map(|mb| mb << 20).collect::<Vec<_>>();
         if (ngram_cfg.is_enabled() || m.cfg.dflash.is_some() || m.draft_model.is_some()) && self.parallel <= 1 {
             unsafe { std::env::set_var("STRATA_SPEC_SNAP", "1") };
         } else {
@@ -985,14 +1001,14 @@ impl Engine {
         // The layer split: `--split`, else the one `calibrate` measured as fastest for these devices, else by free VRAM.
         let split = match split_arg(self.split.as_deref(), self.device.len())? {
             Some(s) => Some(s),
-            None => calibrated_split(&v, &self.device, &bk.iter().map(|b| b.device()).collect::<Vec<_>>()),
+            None => calibrated_split(&v, &self.device_indices(), &bk.backends().map(|b| b.device()).collect::<Vec<_>>()),
         };
         let mut mtp = mtp;
         let (ns, k) = if self.parallel > 1 { (self.parallel, 0) } else { (1, mtp) };
         let mut auto = auto_given.then(|| (auto_min_chunk(self.ctx), auto_max_chunk().max(auto_min_chunk(self.ctx))));
         let mut bk = Some(bk);
         let mut g = loop {
-            match GpuModel::load_split_auto(m, bk.take().unwrap(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto) {
+            match GpuModel::load_split_auto(m, bk.take().unwrap().into_backends(), self.ctx, self.chunk(), &margins, split.as_deref(), k, ns, auto) {
                 // The prefill scratch grows with the chunk: when the default or calibrated chunk runs VRAM out or
                 // leaves it under the margin, halve it (down to 512) and load again on freshly opened devices.
                 Err(e) if auto_chunk && vram_short(&e) => {
@@ -1013,7 +1029,7 @@ impl Engine {
                         retried = true;
                     }
                     if !retried { break Err(e).context(LOAD_HINT)? }
-                    bk = Some(backend::open_all(self.backend.as_deref(), &self.device)?);
+                    bk = Some(backend::RuntimeRegistry::open(self.backend.as_deref(), &self.device)?);
                 }
                 r => break r.context(LOAD_HINT)?,
             }
@@ -1600,11 +1616,16 @@ fn resolve_flags(gpu: bool, parallel: usize, mtp: usize, n_nextn: usize) -> anyh
 }
 
 /// Calibration file for `model` on `backend` and `devices`; CUDA keeps the original name, and a run on several
-/// devices has its own file (`-dev0-1`), so it does not replace the one-GPU calibration.
-fn calibration_path(model: &Path, backend: &str, devices: &[usize]) -> PathBuf {
+/// devices has its own file (`-dev0-1`), so it does not replace the one-GPU calibration. Explicit per-device
+/// backends (`0:hip,1:cuda`) get a `-spec-0-hip-1-cuda` suffix so the same indices on another backend keep their file.
+fn calibration_path(model: &Path, backend: &str, devices: &[DeviceSpec]) -> PathBuf {
     let stem = model.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
     let mut sfx = if backend == "cuda" { String::new() } else { format!("-{backend}") };
-    if devices.len() > 1 { sfx += &format!("-dev{}", devices.iter().map(|d| d.to_string()).collect::<Vec<_>>().join("-")); }
+    if devices.iter().any(|d| d.backend.is_some()) {
+        sfx += &format!("-spec{}", devices.iter().map(|d| format!("-{}-{}", d.index, d.backend.map_or("default", |k| k.as_str()))).collect::<Vec<_>>().join(""));
+    } else if devices.len() > 1 {
+        sfx += &format!("-dev{}", devices.iter().map(|d| d.index.to_string()).collect::<Vec<_>>().join("-"));
+    }
     rusting_strata::expert_cache::cache_dir().join(format!("strata-{stem}{sfx}.json"))
 }
 
@@ -1961,9 +1982,9 @@ enum Cmd {
         vram_margin: Vec<String>,
         #[arg(long)]
         backend: Option<String>,
-        /// GPU index, or several separated by commas (such as 0,1) to calibrate the layer split over those GPUs.
+        /// GPU index, or several separated by commas, optionally with a backend per device (`0,1`, `0:hip,1:cuda`).
         #[arg(long, default_value = "0", value_delimiter = ',')]
-        device: Vec<usize>,
+        device: Vec<DeviceSpec>,
         /// Share of the layers per device, as `--split` of the other commands: calibrate with this split and do not
         /// measure others.
         #[arg(long)]
@@ -2037,8 +2058,8 @@ enum Cmd {
         model: PathBuf,
         #[arg(long)]
         backend: Option<String>,
-        #[arg(long, default_value_t = 0)]
-        device: usize,
+        #[arg(long, default_value = "0")]
+        device: DeviceSpec,
     },
     /// Speed test: for each prompt length, prefill that many tokens of prose, then greedily decode `tg` more at that
     /// depth. Prints prefill and decode tok/s as mean (min-max) over `reps` runs. `--ctx` grows to fit.
@@ -2144,7 +2165,7 @@ enum CalibrateSub {
         #[arg(long)]
         backend: Option<String>,
         #[arg(long, value_delimiter = ',', default_value = "0")]
-        device: Vec<usize>,
+        device: Vec<DeviceSpec>,
         #[arg(long, default_value_t = 4096)]
         ctx: usize,
         #[arg(long, value_delimiter = ',')]
@@ -2703,7 +2724,8 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             // After `finish()`: the expert counters are final, and the record cannot reorder `save_profile()`.
             if let Some(path) = json_out {
-                let device: &[usize] = if r.backend_name() == "cpu" { &[] } else { &engine.device };
+                let dev = engine.device_indices();
+                let device: &[usize] = if r.backend_name() == "cpu" { &[] } else { &dev };
                 let meta = BenchMeta {
                     backend: r.backend_name(),
                     backend_arg: engine.backend.as_deref(),
@@ -2833,7 +2855,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 println!("check: sensenova_loop ok: {} virtual layers ({phys_layers} physical, mhc_streams={}, {} DeltaNet, {} Attn), {} tensors", c.n_layer, c.mhc_streams, n_delta, n_attn, g.tensors.len());
             }
             let types = rusting_strata::gpu_model::gpu_weight_types(&g);
-            let b = backend::open(backend.as_deref(), device)?;
+            let b = backend::open(device.backend.map(|k| k.as_str()).or(backend.as_deref()), device.index)?;
             if b.name() != "vulkan" {
                 say!("check: the shared-memory preflight is Vulkan-only; nothing to check on {}", b.name());
                 return Ok(());
@@ -3405,7 +3427,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     if !o["ctx"].is_null() { rusting_strata::CTX.store(engine.ctx, Relaxed); }
                     if !o["device"].is_null() {
                         // SAFETY: between loads, before the next model opens its GPUs.
-                        unsafe { std::env::set_var("STRATA_DS_DEVICES", engine.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")) }
+                        unsafe { std::env::set_var("STRATA_DS_DEVICES", engine.device_list()) }
                     }
                     // `runner` also sets it, and calibrate runs before `runner`.
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
@@ -3424,7 +3446,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                     set_kv_env_for(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
                     s.stats.lock().unwrap().unload(Some(s.name(&p)));
                     // A margin the page never set stays unset in the measurements too.
-                    vram_margins(&engine.margin_spec(), &engine.device)
+                    vram_margins(&engine.margin_spec(), &engine.device_indices())
                         .map(|mb| if engine.margin_given() { mb } else { vec![] })
                         .and_then(|mb| {
                             let _ = split_arg(engine.split.as_deref(), engine.device.len())?;
@@ -3580,10 +3602,11 @@ fn bench_deepseek(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
     }
     let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
     let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let dev = engine.device_indices();
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
-        device: if backend == "cpu" { &[] } else { &engine.device },
+        device: if backend == "cpu" { &[] } else { &dev },
         model,
         ctx: engine.ctx,
         chunk: 1,
@@ -3629,10 +3652,11 @@ fn $name(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_out:
     }
     let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
     let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let dev = engine.device_indices();
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
-        device: if backend == "cpu" { &[] } else { &engine.device },
+        device: if backend == "cpu" { &[] } else { &dev },
         model,
         ctx: engine.ctx,
         chunk: 1,
@@ -3685,10 +3709,11 @@ fn bench_gemma4(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, js
     }
     let expert = big_expert_stats(m.cfg.n_layer, m.cfg.n_expert);
     let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let dev = engine.device_indices();
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
-        device: if backend == "cpu" { &[] } else { &engine.device },
+        device: if backend == "cpu" { &[] } else { &dev },
         model,
         ctx: engine.ctx,
         // The chunk bench_sample applied through STRATA_G4_CHUNK, not the old token-at-a-time placeholder.
@@ -3768,10 +3793,11 @@ fn bench_inkling2(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, 
         e
     });
     let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let dev = engine.device_indices();
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
-        device: if backend == "cpu" { &[] } else { &engine.device },
+        device: if backend == "cpu" { &[] } else { &dev },
         model,
         ctx: engine.ctx,
         chunk: 1,
@@ -3812,10 +3838,11 @@ fn bench_glm(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_
     }
     let expert = big_expert_stats(m.cfg.n_layer.saturating_sub(m.cfg.n_dense), m.cfg.n_expert);
     let backend = rusting_strata::deepseek::mat::dev_info().map_or("cpu", |i| i.0);
+    let dev = engine.device_indices();
     let meta = BenchMeta {
         backend,
         backend_arg: engine.backend.as_deref(),
-        device: if backend == "cpu" { &[] } else { &engine.device },
+        device: if backend == "cpu" { &[] } else { &dev },
         model,
         ctx: engine.ctx,
         chunk,
@@ -3832,7 +3859,7 @@ fn bench_glm(g: &Gguf, model: &Path, pp: &[usize], tg: usize, reps: usize, json_
 struct CalibSettings {
     model: PathBuf,
     backend: Option<String>,
-    device: Vec<usize>,
+    device: Vec<DeviceSpec>,
     vram_margin: Vec<String>,
     kv: String,
     /// More flags for every measurement ([`CalibSetup::args`]).
@@ -3867,7 +3894,7 @@ struct CalibSettings {
 impl CalibSettings {
     fn new(model: PathBuf) -> Self {
         Self {
-            model, backend: None, device: vec![0], vram_margin: vec![], kv: "f16".into(), extra: vec![],
+            model, backend: None, device: vec![DeviceSpec::bare(0)], vram_margin: vec![], kv: "f16".into(), extra: vec![],
             aux: None, ctx: 4096, samples: 24, reps: 2, warmup: 0, pp: vec![128, 512, 2048], tg: 64,
             chunk_values: vec![256, 512, 1024, 2048, 4096], small_chunks: false, tasks: vec!["prose".into()],
             seed: 1, dry_run: false, timeout: 0, minutes: 30, out: None,
@@ -4377,7 +4404,7 @@ fn calib_backend_name(s: &CalibSettings, measured: &RefCell<String>) -> String {
 
 /// The physical device the search measured on, for the v1 `gpu` compatibility check.
 fn calib_gpu_name(s: &CalibSettings, backend_name: &str) -> String {
-    s.device.first().and_then(|&d| backend::open(Some(backend_name), d).ok())
+    s.device.first().and_then(|d| backend::open(d.backend.map(|k| k.as_str()).or(Some(backend_name)), d.index).ok())
         .map(|b| b.device().to_string()).unwrap_or_default()
 }
 
@@ -4410,7 +4437,8 @@ fn write_knobless_calibration(s: &CalibSettings, baseline: &[Measurement], workl
     v["schema"] = json!(2);
     v["arch"] = json!(arch);
     v["gpu"] = json!(gpu);
-    if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
+    if s.device.len() > 1 { v["devices"] = json!(s.device.iter().map(|d| d.index).collect::<Vec<_>>()); }  // `gpu` names the first one only (#209)
+    if s.device.iter().any(|d| d.backend.is_some()) { v["device_specs"] = json!(s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>()); }
     v["bytes"] = json!(std::fs::metadata(&s.model)?.len());
     v["measured"] = json!({
         "prefill_tok_s": round1(first.prefill_tok_s),
@@ -4437,7 +4465,8 @@ fn write_calibration(s: &CalibSettings, result: &calibrate::SearchResult, worklo
     set_calibrated_threads(&mut v, &best.knobs);  // read back by `serve`/`bench` as the default for --threads
     v["ctx"] = json!(s.ctx); // the context the measurement ran at; never a recommendation to apply later
     v["gpu"] = json!(gpu);
-    if s.device.len() > 1 { v["devices"] = json!(s.device); }  // `gpu` names the first one only (#209)
+    if s.device.len() > 1 { v["devices"] = json!(s.device.iter().map(|d| d.index).collect::<Vec<_>>()); }  // `gpu` names the first one only (#209)
+    if s.device.iter().any(|d| d.backend.is_some()) { v["device_specs"] = json!(s.device.iter().map(|d| d.to_string()).collect::<Vec<_>>()); }
     v["bytes"] = json!(std::fs::metadata(&s.model)?.len());
     v["measured"] = json!({
         "prefill_tok_s": round1(first.prefill_tok_s),
@@ -4495,7 +4524,7 @@ fn calibration_rates(samples: &[Measurement]) -> (Option<f64>, Option<f64>, Opti
 }
 
 fn calibrate_v2(s: &CalibSettings) -> anyhow::Result<()> {
-    backend::check_devices(s.backend.as_deref(), &s.device)?;  // before the GGUF is read: a bad --device fails here
+    backend::validate_specs(&s.device, s.backend.as_deref())?;  // before the GGUF is read: a bad --device fails here
     check_workload_ctx(s)?;
     let g = Gguf::open(&s.model)?;
     let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
@@ -4619,7 +4648,7 @@ fn spec_baseline(s: &CalibSettings) -> Knobs {
 /// The `spec` subcommand: one task-specific sweep of speculative settings, written under `spec` in the calibration
 /// file. It uses the same budgeted search, with each task as its own workload so acceptance can differ by corpus.
 fn calibrate_spec(s: &CalibSettings) -> anyhow::Result<()> {
-    backend::check_devices(s.backend.as_deref(), &s.device)?;
+    backend::validate_specs(&s.device, s.backend.as_deref())?;
     check_workload_ctx(s)?;
     let g = Gguf::open(&s.model)?;
     let arch = g.get("general.architecture").ok().and_then(|v| v.as_str()).unwrap_or("unknown").to_string();
@@ -5912,7 +5941,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 _ => e.chunk.map(|c| match c { ChunkArg::Fixed(n) => n, ChunkArg::Dynamic => auto_min_chunk(e.ctx) }),
             };
             let options = json!({"ctx": e.ctx, "kv": e.kv, "cache_ram": e.cache_ram, "vram_margin": if e.margin_given() { json!(e.vram_margin.join(",")) } else { json!(null) }, "mtp": e.mtp, "chunk": shown_chunk, "chunk_dynamic": dynamic_on,
-                "parallel": e.parallel, "device": e.device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","),
+                "parallel": e.parallel, "device": e.device_list(),
                 "auto_unload": s.idle.lock().unwrap().map_or(0, |d| d.as_secs()),
                 "gpu": e.gpu, "ctx_train": s.stats.lock().unwrap().ctx_train,
                 // The loaded model's projector and n-gram table as the page chose them ("" for the default), and the
@@ -6647,15 +6676,55 @@ mod flag_tests {
 
     #[test]
     fn calibration_file_per_backend_and_device_set() {
-        let name = |b, d: &[usize]| super::calibration_path(std::path::Path::new("/m/Q-8B.gguf"), b, d).file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(name("cuda", &[0]), "strata-Q-8B.json");
-        assert_eq!(name("cuda", &[1]), "strata-Q-8B.json");
-        assert_eq!(name("vulkan", &[0]), "strata-Q-8B-vulkan.json");
-        assert_eq!(name("vulkan", &[0, 1]), "strata-Q-8B-vulkan-dev0-1.json");
-        assert_eq!(name("cuda", &[1, 0]), "strata-Q-8B-dev1-0.json");
+        let name = |b, d: &str| super::calibration_path(std::path::Path::new("/m/Q-8B.gguf"), b, &super::DeviceSpec::parse_list(d).unwrap()).file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name("cuda", "0"), "strata-Q-8B.json");
+        assert_eq!(name("cuda", "1"), "strata-Q-8B.json");
+        assert_eq!(name("vulkan", "0"), "strata-Q-8B-vulkan.json");
+        assert_eq!(name("vulkan", "0,1"), "strata-Q-8B-vulkan-dev0-1.json");
+        assert_eq!(name("cuda", "1,0"), "strata-Q-8B-dev1-0.json");
+        assert_eq!(name("cuda", "0:hip"), "strata-Q-8B-spec-0-hip.json");
+        assert_eq!(name("cuda", "0:hip,1:cuda"), "strata-Q-8B-spec-0-hip-1-cuda.json");
+        assert_eq!(name("vulkan", "0:hip,1"), "strata-Q-8B-vulkan-spec-0-hip-1-default.json");
     }
     #[cfg(target_os = "linux")]
     use super::cpu_topology_groups;
+
+    #[test]
+    fn device_flag_accepts_per_device_backends_and_rejects_bad_entries() {
+        use super::{Cli, Cmd};
+        let cli = Cli::try_parse_from(["rustingstrata", "bench", "--model", "m.gguf", "--device", "0:hip,1:cuda"]).unwrap();
+        let Some(Cmd::Bench { engine, .. }) = cli.cmd else { panic!("wrong command") };
+        assert_eq!(engine.device_list(), "0:hip,1:cuda");
+        assert_eq!(engine.device_indices(), vec![0, 1]);
+        assert_eq!(engine.device[0].backend, Some(rusting_strata::backend::BackendKind::Hip));
+
+        let cli = Cli::try_parse_from(["rustingstrata", "serve", "--device", "0:hip"]).unwrap();
+        let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("wrong command") };
+        assert_eq!(engine.device_list(), "0:hip");
+
+        let cli = Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--device", "0:cuda,1:vulkan"]).unwrap();
+        let Some(Cmd::Calibrate { device, .. }) = cli.cmd else { panic!("wrong command") };
+        assert_eq!(device.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","), "0:cuda,1:vulkan");
+
+        let cli = Cli::try_parse_from(["rustingstrata", "check", "--model", "m.gguf", "--device", "1:vulkan"]).unwrap();
+        let Some(Cmd::Check { device, .. }) = cli.cmd else { panic!("wrong command") };
+        assert_eq!(device.to_string(), "1:vulkan");
+
+        for bad in ["0:rocm", "0:", ":hip", "x", "0,"] {
+            assert!(Cli::try_parse_from(["rustingstrata", "serve", "--device", bad]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bench_sample_args_round_trip_device_specs() {
+        let mut s = super::CalibSettings::new(PathBuf::from("m.gguf"));
+        s.device = super::DeviceSpec::parse_list("0:hip,1:cuda").unwrap();
+        let args = super::bench_sample_args(&s, &super::Knobs::default(), &s.pp, s.reps, Path::new("out.json"), None);
+        let mut argv = vec![std::ffi::OsString::from("rustingstrata")];
+        argv.extend(args);
+        let Some(super::Cmd::Bench { engine, .. }) = super::Cli::try_parse_from(&argv).unwrap().cmd else { panic!("wrong command") };
+        assert_eq!(engine.device_list(), "0:hip,1:cuda");
+    }
 
     #[test]
     fn serve_takes_an_mcp_file() {
@@ -6696,13 +6765,23 @@ mod flag_tests {
         assert_eq!(e.with(&serde_json::json!({"vram_margin": null})).unwrap().vram_margin, e.vram_margin);
         // A per-device margin is read against the `device` of the same body.
         let two = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "0:512,1:256"})).unwrap();
-        assert_eq!((&two.device[..], two.vram_margin), (&[0, 1][..], vec!["0:512".to_string(), "1:256".to_string()]));
+        assert_eq!((two.device_indices(), two.vram_margin), (vec![0, 1], vec!["0:512".to_string(), "1:256".to_string()]));
+        // Per-device backends parse through `/api/load`; an unknown kind and a multi-device HIP list are refused.
+        let hip = e.with(&serde_json::json!({"device": "0:hip"})).unwrap();
+        assert_eq!(hip.device_list(), "0:hip");
+        assert_eq!(hip.device_indices(), vec![0]);
+        assert!(e.with(&serde_json::json!({"device": "0:hip,1:cuda"})).is_err());
+        #[derive(clap::Parser)]
+        struct H { #[command(flatten)] e: super::Engine }
+        let hip_default = <H as clap::Parser>::parse_from(["t", "--backend", "hip"]).e;
+        assert!(hip_default.with(&serde_json::json!({"device": "0,1"})).is_err());
+        assert!(hip_default.with(&serde_json::json!({"device": "0"})).is_ok());
         assert!(e.with(&serde_json::json!({"device": "0", "vram_margin": "512,256"})).is_err());
         assert_eq!(e.with(&serde_json::json!({"kv": "q4"})).unwrap().kv, "q4");
         assert_eq!(e.with(&serde_json::json!({"kv": "q2"})).unwrap().kv, "q2");
         assert_eq!(e.with(&serde_json::Value::Null).unwrap().ctx, e.ctx);
         let n = e.with(&serde_json::json!({"parallel": 3, "device": "1, 0"})).unwrap();
-        assert_eq!((n.parallel, &n.device[..]), (3, &[1, 0][..]));
+        assert_eq!((n.parallel, n.device_indices()), (3, vec![1, 0]));
         let mut slots = n.clone();
         slots.mtp = Some(0);
         assert_eq!(slots.with(&serde_json::json!({"parallel": 1})).unwrap().mtp, None);
@@ -6713,6 +6792,7 @@ mod flag_tests {
             serde_json::json!({"vram_margin": -1}), serde_json::json!({"vram_margin": 1 << 21}), serde_json::json!({"vram_margin": "big"}),
             serde_json::json!({"vram_margin": "x:512"}), serde_json::json!({"vram_margin": ""}), serde_json::json!({"vram_margin": true}),
             serde_json::json!({"parallel": 0}), serde_json::json!({"device": ""}), serde_json::json!({"device": "0,x"}), serde_json::json!({"device": 1}),
+            serde_json::json!({"device": "0:rocm"}), serde_json::json!({"device": "0:"}), serde_json::json!({"device": "0:hip,"}),
             serde_json::json!({"threads": 2000}), serde_json::json!({"threads": -2})] {
             assert!(e.with(&bad).is_err(), "{bad}");
         }
@@ -6732,16 +6812,16 @@ mod flag_tests {
         // Indexed margin (`0:512,1:256`) must fail if a referenced GPU is dropped, and succeed if reordered (`1,0`).
         let indexed = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "0:512,1:256"})).unwrap();
         assert!(indexed.with(&serde_json::json!({"device": "0"})).is_err());
-        assert_eq!(indexed.with(&serde_json::json!({"device": "1,0"})).unwrap().device, vec![1, 0]);
+        assert_eq!(indexed.with(&serde_json::json!({"device": "1,0"})).unwrap().device_indices(), vec![1, 0]);
 
         // A single uniform margin stays valid across any device count.
         let uniform = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "512"})).unwrap();
-        assert_eq!(uniform.with(&serde_json::json!({"device": "0"})).unwrap().device, vec![0]);
+        assert_eq!(uniform.with(&serde_json::json!({"device": "0"})).unwrap().device_indices(), vec![0]);
 
         // A carried `--split` with 2 shares must fail when `/api/load` widens `device` to 3 GPUs, and pass on 1 GPU.
         let split = <T as clap::Parser>::parse_from(["t", "--device", "0,1", "--split", "30,70"]).e;
         assert!(split.with(&serde_json::json!({"device": "0,1,2"})).is_err());
-        assert_eq!(split.with(&serde_json::json!({"device": "0"})).unwrap().device, vec![0]);
+        assert_eq!(split.with(&serde_json::json!({"device": "0"})).unwrap().device_indices(), vec![0]);
     }
 
     #[test]
@@ -7245,12 +7325,12 @@ mod calibrate_cli_tests {
             "--mtp-model", "head.gguf",
         ]).unwrap();
         let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("wrong command") };
-        let mb = vram_margins(&engine.vram_margin, &engine.device).unwrap();
+        let mb = vram_margins(&engine.vram_margin, &engine.device_indices()).unwrap();
         let s = serve_calib_settings(Path::new("m.gguf"), &engine, &mb);
         assert_eq!(s.ctx, 32768);
         assert_eq!(s.kv, "turbo4-3");
         assert_eq!(s.backend.as_deref(), Some("vulkan"));
-        assert_eq!(s.device, vec![1, 0]);
+        assert_eq!(s.device.iter().map(|d| d.index).collect::<Vec<_>>(), vec![1, 0]);
         assert_eq!(s.vram_margin, vec!["256", "512"]);
         assert_eq!(s.aux, Some(("--mtp-model", PathBuf::from("head.gguf"))));
         assert_eq!(s.extra, [
@@ -7275,7 +7355,7 @@ mod calibrate_cli_tests {
         assert_eq!(bench.host_share, 4);
         assert!(bench.arena && bench.pin && bench.prefill_cpu);
         assert_eq!(bench.backend.as_deref(), Some("vulkan"));
-        assert_eq!(bench.device, vec![1, 0]);
+        assert_eq!(bench.device_indices(), vec![1, 0]);
         // `calibrate` intentionally uses the free-VRAM split across `--device` and ignores `--split` (docs/CALIBRATION.md).
         assert_eq!(bench.split, None);
         assert_eq!(bench.vram_margin, vec!["256", "512"]);
