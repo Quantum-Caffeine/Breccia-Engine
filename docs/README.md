@@ -13,6 +13,7 @@ Install, quick start and the headline numbers are in the [README](../README.md).
 - [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md): every GPU tried so far.
 - [AMD.md](AMD.md): known AMD issues and what to send in a report.
 - [HIP.md](HIP.md): the HIP (ROCm) backend for AMD cards.
+- [P2-device-spec.md](P2-device-spec.md): StrataMix P2 `DeviceSpec`, `--device INDEX[:BACKEND]` and per-device runtimes.
 - [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md): settings for DeepSeek-V4.1 on 2x L40S, not yet measured on that machine.
 
 ## Benchmark history

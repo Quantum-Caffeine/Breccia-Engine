@@ -319,8 +319,13 @@ pub(crate) mod dev {
         // Unset or 0: every matvec runs on the CPU.
         if std::env::var("STRATA_DS_GPU").map_or(true, |v| v == "0") { return None; }
         let kind = std::env::var("STRATA_DS_BACKEND").ok();
-        let ids: Vec<usize> = std::env::var("STRATA_DS_DEVICES").ok()
-            .map(|v| v.split(',').filter_map(|d| d.trim().parse().ok()).collect()).filter(|v: &Vec<usize>| !v.is_empty()).unwrap_or(vec![0]);
+        let ids: Vec<crate::backend::DeviceSpec> = std::env::var("STRATA_DS_DEVICES").ok()
+            .and_then(|v| crate::backend::DeviceSpec::parse_list(&v).ok())
+            .filter(|v| !v.is_empty()).unwrap_or_else(|| vec![crate::backend::DeviceSpec::bare(0)]);
+        if let Err(e) = crate::backend::validate_specs(&ids, kind.as_deref()) {
+            crate::say!("{e:#}; running without the GPU");
+            return None;
+        }
         // `STRATA_DS_GPU_EXPERTS` is the absolute weight budget in GB (plain weights and expert cache). Unset:
         // `STRATA_DS_GPU_FRACTION` of free VRAM (80% by default, 90% for GLM), which keeps the old defaults on a
         // 12 GB card and uses most of an 80 GB one. A pair `small,large` gives a card with less than 8 GB free its
@@ -330,7 +335,8 @@ pub(crate) mod dev {
         let frac = |free: usize| gpu_fraction(&fracs, free);
         let mut bes = vec![];
         for d in ids {
-            match crate::backend::open(kind.as_deref(), d) {
+            let kind = d.backend.map(|k| k.as_str()).or(kind.as_deref());
+            match crate::backend::open(kind, d.index) {
                 Ok(be) => bes.push(be),
                 Err(e) => { crate::say!("GPU {d}: {e:#}; running without it"); return None; }
             }

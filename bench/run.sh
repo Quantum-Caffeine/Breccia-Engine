@@ -8,7 +8,9 @@
 # Examples:
 #   bench/run.sh --model model.gguf --backend cuda --device 0,1
 #   bench/run.sh --model model.gguf --backend hip --device 0 --out target/p1-bench/hip-rx9070xt
-#   bench/run.sh --model model.gguf --backend cuda --device 0,1 --trace
+#   bench/run.sh --model model.gguf --device 0:hip --label hip-rx9070xt
+#   bench/run.sh --model model.gguf --backend cuda --device 0:cuda,1:cuda --trace
+#   bench/run.sh --model model.gguf --device 0:hip,1:cuda   # parsed; refused until P3 (HIP split)
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -31,8 +33,10 @@ usage: bench/run.sh --model MODEL.gguf [options]
 
 Runs `rustingstrata bench` for prefill lengths 512,4096,32768 and decode 128.
   --model PATH       GGUF model (required)
-  --backend NAME     cuda (default), hip, or vulkan
-  --device LIST      comma-separated device indices (default: 0; pass 0,1 explicitly for a CUDA split)
+  --backend NAME     default backend for bare entries: cuda (default), hip, or vulkan
+  --device LIST      comma-separated entries INDEX or INDEX:BACKEND, such as 0, 0:hip,
+                     0,1, 0:cuda,1:cuda or 0:hip,1:cuda (default: 0; a bare index inherits --backend;
+                     HIP runs one device until the P3 split/transport)
   --pp LIST          prefill lengths (default: 512,4096,32768)
   --tg N             decode tokens (default: 128)
   --reps N           repetitions per row (default: 3)
@@ -105,13 +109,35 @@ if [ "$DEVICE_SET" -eq 0 ]; then
 fi
 if [ -n "$DEVICE" ]; then
     case $DEVICE in
-        *[!0-9,]*) echo "bench/run.sh: --device must be comma-separated non-negative integers (got '$DEVICE')" >&2; exit 2 ;;
+        *[!0-9a-zA-Z:,]*) echo "bench/run.sh: --device must be comma-separated INDEX or INDEX:BACKEND entries (got '$DEVICE')" >&2; exit 2 ;;
         ,*|*,|*,,*) echo "bench/run.sh: --device has an empty entry: '$DEVICE'" >&2; exit 2 ;;
     esac
-fi
-if [ "$BACKEND" = hip ]; then
-    if [ -n "$DEVICE" ] && [ "$DEVICE" != 0 ]; then
-        echo "bench/run.sh: HIP in P1 runs one device; pass --device 0 (got '$DEVICE')" >&2
+    NDEV=0
+    HAS_HIP=0
+    OLD_IFS=$IFS
+    IFS=,
+    for entry in $DEVICE; do
+        IFS=$OLD_IFS
+        case $entry in
+            ''|*[!0-9a-zA-Z:]*) echo "bench/run.sh: invalid --device entry '$entry' in '$DEVICE'" >&2; exit 2 ;;
+        esac
+        idx=${entry%%:*}
+        rest=${entry#*:}
+        case $idx in ''|*[!0-9]*) echo "bench/run.sh: invalid GPU index in --device entry '$entry'" >&2; exit 2 ;; esac
+        if [ "$idx" = "$entry" ]; then
+            kind=
+        else
+            kind=$rest
+            case $kind in cuda|hip|vulkan) ;; *) echo "bench/run.sh: unknown backend '$kind' in --device entry '$entry' (cuda, vulkan or hip)" >&2; exit 2 ;; esac
+        fi
+        resolved=${kind:-$BACKEND}
+        if [ "$resolved" = hip ]; then HAS_HIP=1; fi
+        NDEV=$((NDEV + 1))
+        IFS=,
+    done
+    IFS=$OLD_IFS
+    if [ "$NDEV" -gt 1 ] && [ "$HAS_HIP" -eq 1 ]; then
+        echo "bench/run.sh: HIP in P2 runs one device; use one --device entry with cuda or vulkan for a split (got '$DEVICE')" >&2
         exit 2
     fi
 fi
