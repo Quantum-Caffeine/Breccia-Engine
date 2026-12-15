@@ -29,6 +29,8 @@ static NO_GRAPH: LazyLock<bool> = LazyLock::new(|| {
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRACE").is_some());
 /// The CU counts of the devices opened so far, by index: the dense GEMV sizes its launch by its own device's.
 static N_CU: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
+/// Pinned host buffers handed out by `alloc_shared_host`, by range (start, end): `htod_on` reads them directly.
+static SHARED_HOST: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 // The device the calling thread has selected: `hipSetDevice` is per-thread, so a worker thread that never selected
 // the card runs its calls against device 0, where this card's streams, buffers and graphs are unknown.
 thread_local! {
@@ -621,7 +623,8 @@ impl Gpu {
         // From a range `pin_host` registered the DMA reads `src` itself: no host copy through the ring, which runs
         // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging).
         let (s0, s1) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
-        if src.len() < RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b) {
+        let shared = SHARED_HOST.lock().unwrap().iter().any(|&(a, b)| a <= s0 && s1 <= b);
+        if src.len() < RING_MIN || shared || self.pinned.read().unwrap().iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b) {
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
                                                      ffi::MEMCPY_H2D, stream) };
             return self.hip.check(r, "hipMemcpyAsync(htod)");
@@ -946,6 +949,28 @@ impl Drop for PinnedHost {
     fn drop(&mut self) { unsafe { (self.hip.host_free)(self.p) }; }
 }
 
+/// Pinned host memory owned by a `SharedHost` buffer (`alloc_shared_host`): `htod` reads it directly, and the range
+/// leaves `SHARED_HOST` before `PinnedHost` frees it.
+struct HipSharedHost {
+    _owner: PinnedHost,
+    ptr: *mut f32,
+    len: usize,
+    range: (usize, usize),
+}
+
+unsafe impl Send for HipSharedHost {}
+unsafe impl Sync for HipSharedHost {}
+
+impl Drop for HipSharedHost {
+    fn drop(&mut self) {
+        SHARED_HOST.lock().unwrap().retain(|&r| r != self.range);
+    }
+}
+
+impl crate::backend::SharedHost for HipSharedHost {
+    fn f32s(&mut self) -> &mut [f32] { unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) } }
+}
+
 /// Pinned host memory used as a ring for `htod`: a region is free again once the copy that read it has completed.
 struct Staging {
     /// Owns the pinned allocation; dropping it frees the ring.
@@ -1245,6 +1270,25 @@ impl Backend for Gpu {
 
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.side, src, dst, off) }
 
+    /// Pinned host memory (`hipHostMalloc`, portable) owned by a `SharedHost` buffer: the split's hand-off uses it
+    /// as the staging area between devices, and `htod` copies from it directly.
+    fn alloc_shared_host(&self, n: usize) -> anyhow::Result<Option<Box<dyn crate::backend::SharedHost>>> {
+        self.use_dev();
+        let n = n.max(1);
+        let mut host: *mut c_void = std::ptr::null_mut();
+        let r = unsafe { (self.hip.host_malloc)(&mut host, 4 * n, ffi::HOST_MALLOC_PORTABLE | ffi::HOST_MALLOC_MAPPED) };
+        if r != 0 { return Ok(None); }
+        unsafe { std::ptr::write_bytes(host as *mut u8, 0, 4 * n) };
+        let range = (host as usize, host as usize + 4 * n);
+        SHARED_HOST.lock().unwrap().push(range);
+        Ok(Some(Box::new(HipSharedHost {
+            _owner: PinnedHost { hip: self.hip.clone(), p: host },
+            ptr: host.cast::<f32>(),
+            len: n,
+            range,
+        })))
+    }
+
     /// `hipHostRegister` of the pages under `data`, read-only when the runtime takes that flag (the model file is
     /// mapped read-only).
     fn pin_host(&self, data: &[u8]) -> anyhow::Result<bool> { self.pin_range(data, true) }
@@ -1262,6 +1306,7 @@ impl Backend for Gpu {
     fn host_is_pinned(&self, data: &[u8]) -> bool {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
         self.pinned.read().unwrap().iter().any(|&(s, e, _, _)| s <= a && b <= e)
+            || SHARED_HOST.lock().unwrap().iter().any(|&(s, e)| s <= a && b <= e)
     }
     fn host_ptr(&self, data: &[u8]) -> Option<u64> {
         let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());

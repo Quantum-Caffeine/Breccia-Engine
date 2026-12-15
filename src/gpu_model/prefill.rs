@@ -1564,8 +1564,15 @@ impl GpuModel<'_> {
         if rows.is_some() {
             // A --device split: the next part takes the rows' hidden states as its input.
             let Some(nx) = self.next.as_deref_mut() else { return Ok(()) };
-            let xs = self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, t * d)?;
-            return nx.prefill_chunk(toks, Some((&xs, pe)), rows);
+            let check = crate::boundary::LayerBoundary::check_enabled();
+            let boundary = self.boundary.as_mut().expect("split part without a layer boundary");
+            let slab = &self.pf.as_ref().unwrap().slab;
+            let host = crate::boundary::read_f32(boundary, self.gpu.as_ref(), slab, 0, nx.gpu.as_ref(), t * d, &mut self.handoff, check)?;
+            let xs = host.as_slice();
+            let r = nx.prefill_chunk(toks, Some((xs, pe)), rows);
+            // The receiver's upload from the shared host buffer may be asynchronous: finish it before reusing the buffer.
+            let s = nx.gpu.sync();
+            return r.and(s);
         }
         if fill && is_eagle {
             g.dtod(&pf.slab, 4 * (t - 1) * d, &self.x, 0, 4 * d)?;
@@ -1637,12 +1644,22 @@ impl GpuModel<'_> {
         if let Some(o) = out {
             let nrow = toks.len() * d;
             let slab = &self.pf.as_ref().unwrap().slab;
+            let pinned = o.buf.is_some();
+            let check = crate::boundary::LayerBoundary::check_enabled();
             match o.buf.as_mut() {
                 Some(b) => {
                     let s = &mut b.f32s()[..nrow];
                     self.gpu.dtoh(slab, 0, unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr().cast::<u8>(), 4 * nrow) })?;
                 }
                 None => o.xs = self.gpu.get::<f32>(slab, 0, nrow)?,
+            }
+            if let Some(boundary) = self.boundary.as_mut() {
+                let transport = if pinned { crate::boundary::BoundaryTransport::PinnedHost } else { crate::boundary::BoundaryTransport::PageableHost };
+                boundary.record_handoff(4 * nrow, transport);
+                if check {
+                    if let Some(b) = o.buf.as_mut() { boundary.validate_host(&b.f32s()[..nrow])?; }
+                    else { boundary.validate_host(&o.xs[..nrow])?; }
+                }
             }
             (o.n, o.pe) = (nrow, pe.to_vec());
             pp.mark(&*self.gpu, pf_prof::OUT)?;
@@ -1651,12 +1668,18 @@ impl GpuModel<'_> {
         }
         let Some(nx) = self.next.as_deref_mut() else { pp.report(self.first, pos0, toks.len()); return Ok(()) };
         (nx.rope_offset, nx.pf_mrope) = (self.rope_offset, self.pf_mrope.clone());
-        let xs = self.gpu.get::<f32>(&self.pf.as_ref().unwrap().slab, 0, toks.len() * d)?;
+        let check = crate::boundary::LayerBoundary::check_enabled();
+        let boundary = self.boundary.as_mut().expect("split part without a layer boundary");
+        let slab = &self.pf.as_ref().unwrap().slab;
+        let host = crate::boundary::read_f32(boundary, self.gpu.as_ref(), slab, 0, nx.gpu.as_ref(), toks.len() * d, &mut self.handoff, check)?;
         pp.mark(&*self.gpu, pf_prof::OUT)?;
         pp.report(self.first, pos0, toks.len());
-        let r = nx.prefill_chunk(toks, Some((&xs, pe)), None);
+        let xs = host.as_slice();
+        let r = nx.prefill_chunk(toks, Some((xs, pe)), None);
         nx.pf_mrope = None;
-        r
+        // The receiver's upload from the shared host buffer may be asynchronous: finish it before reusing the buffer.
+        let s = nx.gpu.sync();
+        r.and(s)
     }
 
     /// `step_rows` for up to `batch_cap` distinct slots, on the GEMM kernels of prefill: one decode step a row, each

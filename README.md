@@ -193,6 +193,16 @@ mixte n'est disponible.
 - [P3.1 — probe HIP/ROCm Windows et guard mixte](docs/P3.1-hip-windows-probe.md)
 - Probe : [`tools/hip_probe.cpp`](tools/hip_probe.cpp)
 
+## StrataMix P3.2 — frontière de split et transport par mémoire hôte
+
+Cette tranche ajoute une frontière unique `LayerBoundary` entre deux parts `GpuModel`, le transport des
+activations par mémoire hôte épinglée (avec repli pageable), la synchronisation des deux runtimes et les
+diagnostics `STRATA_SPLIT_CHECK`. Aucun P2P n'est supposé. Un split mixte réel HIP+CUDA a été exécuté sur la
+RX 9070 XT et la RTX 4060 Ti : génération bornée de 1 token et parité `logits_parity` sur 32 pas de décodage
+(37 positions contre la référence CPU, pire ratio 0.10664 pour un seuil de 0.15). Aucun débit mixte n'est mesuré.
+
+- [P3.2 — frontière de split et transport par mémoire hôte](docs/P3.2-split-boundary.md)
+
 ## Development
 
 ```bash

@@ -5,6 +5,10 @@
 //!
 //!   STRATA_MODEL=/path/model.gguf cargo test --locked --test logits_parity -- --ignored --nocapture
 //!   STRATA_MODEL=/path/model.gguf STRATA_PARITY_SPLIT=cuda cargo test --locked --test logits_parity -- --ignored
+//!   STRATA_MODEL=/path/model.gguf STRATA_PARITY_SPLIT=hip+cuda cargo test --locked --test logits_parity -- --ignored
+//!
+//! `STRATA_PARITY_STEPS=N` additionally feeds N greedy CPU-reference tokens to both models (default 0, the prompt
+//! only), and `STRATA_PARITY_HIP_DEVICE`/`STRATA_PARITY_CUDA_DEVICE` choose the devices for `hip+cuda` (default 1/0).
 //!
 //! Threshold: max |logit_gpu - logit_cpu| <= 0.05 * logit_range for the default model, 0.15 * range for other
 //! models (the same bounds as `gpu_forward_matches_cpu_reference` in tests/gpu_model.rs). A different argmax is
@@ -62,21 +66,34 @@ fn logits_parity() {
         Ok(v) => v.parse::<usize>().unwrap_or_else(|_| panic!("invalid STRATA_PARITY_MARGIN={v}")),
         Err(_) => usize::MAX / 2,
     };
+    let steps = match std::env::var("STRATA_PARITY_STEPS") {
+        Ok(v) => v.parse::<usize>().unwrap_or_else(|_| panic!("invalid STRATA_PARITY_STEPS={v}")),
+        Err(_) => 0,
+    };
     let split = std::env::var("STRATA_PARITY_SPLIT").ok().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
     if let Some(s) = &split {
-        assert_eq!(s, "cuda", "logits_parity: STRATA_PARITY_SPLIT currently supports only 'cuda' (two CUDA devices)");
+        assert!(
+            matches!(s.as_str(), "cuda" | "hip+cuda"),
+            "logits_parity: STRATA_PARITY_SPLIT supports 'cuda' (two CUDA devices) or 'hip+cuda' (HIP first, CUDA second)"
+        );
     }
 
     let g = Gguf::open(&p).unwrap_or_else(|e| panic!("logits_parity: cannot open {}: {e:#}", p.display()));
     let m = Model::load(&g).unwrap_or_else(|e| panic!("logits_parity: cannot load CPU model: {e:#}"));
     let tok = Tokenizer::from_gguf(&g).unwrap_or_else(|e| panic!("logits_parity: cannot load tokenizer: {e:#}"));
-    let ids = tok.encode("The capital of France is").unwrap_or_else(|e| panic!("logits_parity: tokenize failed: {e:#}"));
+    let mut ids = tok.encode("The capital of France is").unwrap_or_else(|e| panic!("logits_parity: tokenize failed: {e:#}"));
     let mut st = State::new(&m.cfg);
-    let want: Vec<Vec<f32>> = ids.iter().map(|&t| m.step(&mut st, t)).collect();
+    let mut want: Vec<Vec<f32>> = ids.iter().map(|&t| m.step(&mut st, t)).collect();
+    for step in 0..steps {
+        let next = ops::argmax(want.last().unwrap_or_else(|| panic!("logits_parity: empty prompt"))) as u32;
+        eprintln!("logits_parity: greedy CPU step {step}: token {next}");
+        ids.push(next);
+        want.push(m.step(&mut st, next));
+    }
     let tol = if common::is_default_model(&p) { TOL_DEFAULT_MODEL } else { TOL_OTHER_MODEL };
     eprintln!(
-        "logits_parity: model={} tokens={} threshold={tol} (max |dlogit| <= threshold * logit_range), margin={margin}",
-        p.display(), ids.len()
+        "logits_parity: model={} tokens={} steps={} threshold={tol} (max |dlogit| <= threshold * logit_range), margin={margin}",
+        p.display(), ids.len(), steps
     );
 
     let mut ran = 0usize;
@@ -96,6 +113,21 @@ fn logits_parity() {
             Box::new(rusting_strata::cuda::Gpu::new(dev).unwrap_or_else(|e| panic!("{label}: cuda device {dev} open failed: {e:#}")))
         };
         let mut gm = GpuModel::load_split(&m, vec![open(0), open(1)], 256, 0, margin, 0, 1)
+            .unwrap_or_else(|e| panic!("{label}: load failed: {e:#}"));
+        overall = overall.max(check_model(label, &mut gm, &ids, &want, tol));
+        ran += 1;
+    }
+    if split.as_deref() == Some("hip+cuda") {
+        let label = "split:hip+cuda";
+        let dev = |key: &str, default: usize| match std::env::var(key) {
+            Ok(v) => v.parse::<usize>().unwrap_or_else(|_| panic!("{label}: invalid {key}={v}")),
+            Err(_) => default,
+        };
+        let hip_dev = dev("STRATA_PARITY_HIP_DEVICE", 1);
+        let cuda_dev = dev("STRATA_PARITY_CUDA_DEVICE", 0);
+        let hip = rusting_strata::hip::Gpu::new(hip_dev).unwrap_or_else(|e| panic!("{label}: hip device {hip_dev} open failed: {e:#}"));
+        let cuda = rusting_strata::cuda::Gpu::new(cuda_dev).unwrap_or_else(|e| panic!("{label}: cuda device {cuda_dev} open failed: {e:#}"));
+        let mut gm = GpuModel::load_split(&m, vec![Box::new(hip), Box::new(cuda)], 256, 0, margin, 0, 1)
             .unwrap_or_else(|e| panic!("{label}: load failed: {e:#}"));
         overall = overall.max(check_model(label, &mut gm, &ids, &want, tol));
         ran += 1;
