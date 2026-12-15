@@ -20,6 +20,7 @@ pub mod grammar;
 pub mod tokenizer;
 pub mod model;
 pub mod backend;
+pub mod boundary;
 pub mod trace;
 pub mod cuda;
 pub mod vulkan;

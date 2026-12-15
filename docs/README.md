@@ -15,6 +15,7 @@ Install, quick start and the headline numbers are in the [README](../README.md).
 - [HIP.md](HIP.md): the HIP (ROCm) backend for AMD cards.
 - [P2-device-spec.md](P2-device-spec.md): StrataMix P2 `DeviceSpec`, `--device INDEX[:BACKEND]` and per-device runtimes.
 - [P3.1-hip-windows-probe.md](P3.1-hip-windows-probe.md): StrataMix P3.1 HIP/ROCm probe on Windows, visible devices and mixed `DeviceSpec` guard.
+- [P3.2-split-boundary.md](P3.2-split-boundary.md): StrataMix P3.2 single layer boundary, host-memory transport and `STRATA_SPLIT_CHECK` diagnostics (mixed HIP+CUDA 32-step parity observed; no mixed throughput measured).
 - [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md): settings for DeepSeek-V4.1 on 2x L40S, not yet measured on that machine.
 
 ## Benchmark history

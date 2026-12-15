@@ -79,6 +79,7 @@ fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else 
 mod arena;
 mod host_share;
 mod prefill;
+use crate::boundary::{LayerBoundary, transfer_f32};
 pub mod pf_prof;
 
 use host_share::{HOST_BLOCKS, HostShare};
@@ -801,6 +802,12 @@ pub struct GpuModel<'a> {
     /// The part on the next device of a model split by layers (`load_split`): this part's hidden state goes to it
     /// through host memory, and the last part computes the logits. Public calls go to the first part.
     next: Option<Box<GpuModel<'a>>>,
+    /// The single layer cut between this part and `next` (P3.2): its backends, split layer and transport diagnostics.
+    /// `None` on the last part and on a single-device model.
+    boundary: Option<LayerBoundary>,
+    /// Pinned host buffers this part uses to hand its hidden rows to `next` (decode and sequential prefill), reused.
+    /// Declared after `gpu`, so they are freed after it.
+    handoff: Vec<Box<dyn crate::backend::SharedHost>>,
     /// The VRAM this part's load left free (`--vram-margin`): what `vram_reserve(None)` keeps free again.
     vram_margin: usize,
     /// The current slot (`load_slots`), whose state the other methods use, and the others' (entry `cur` is stale).
@@ -988,7 +995,16 @@ impl<'a> GpuModel<'a> {
         for p in &mut parts { p.k = k; p.nsnap = nsnap; }
         let mut it = parts.into_iter().rev();
         let mut acc = it.next().unwrap();
-        for mut p in it { p.next = Some(Box::new(acc)); acc = p; }
+        for mut p in it {
+            let (from_name, to_name) = (p.gpu.name(), acc.gpu.name());
+            let (from_device, to_device) = (p.gpu.device(), acc.gpu.device());
+            p.boundary = Some(LayerBoundary::new(acc.first, from_name, &from_device, to_name, &to_device));
+            p.next = Some(Box::new(acc));
+            acc = p;
+        }
+        if let Some(b) = &acc.boundary {
+            if LayerBoundary::check_enabled() { crate::say!("split boundary {} (STRATA_SPLIT_CHECK on)", b.label()); }
+        }
         Ok(acc)
     }
 
@@ -1729,10 +1745,10 @@ impl<'a> GpuModel<'a> {
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, boundary: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
-                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
+                      kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new(), handoff: Vec::new() })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -2298,11 +2314,15 @@ impl<'a> GpuModel<'a> {
         self.finish(nt, 0, None)?;
         // As in `pass`: every hyper-connection stream of the residual, and the PLE input.
         let c = &self.m.cfg;
-        let xs = self.gpu.get::<f32>(&self.x, 0, nt * c.hc_n.max(1) * c.n_embd)?;
-        let pe = match self.bufs.get("emb") { Some(e) => self.gpu.get::<f32>(e, 0, nt * c.n_embd)?, None => vec![] };
+        let check = LayerBoundary::check_enabled();
         let nx = self.next.as_deref_mut().unwrap();
-        nx.gpu.put(&xs, &nx.x, 0)?;
-        if !pe.is_empty() { nx.gpu.put(&pe, &nx.bufs["emb"], 0)?; }
+        let boundary = self.boundary.as_mut().expect("split part without a layer boundary");
+        transfer_f32(boundary, self.gpu.as_ref(), &self.x, 0, nx.gpu.as_ref(), &nx.x, 0,
+                     nt * c.hc_n.max(1) * c.n_embd, &mut self.handoff, check)?;
+        if let Some(e) = self.bufs.get("emb") {
+            transfer_f32(boundary, self.gpu.as_ref(), e, 0, nx.gpu.as_ref(), &nx.bufs["emb"], 0,
+                         nt * c.n_embd, &mut self.handoff, check)?;
+        }
         if crate::trace::on() {
             crate::trace::split("decode", self.first, self.layers.len(), nt, t1 - t0, sync, t1.elapsed(), self.gpu.as_ref());
         }
@@ -2636,11 +2656,15 @@ impl<'a> GpuModel<'a> {
         let t1 = std::time::Instant::now();
         self.finish(nt, gq_min(self.pos, nt), None)?;
         let c = &self.m.cfg;
-        let xs = self.gpu.get::<f32>(&self.x, 0, nt * c.hc_n.max(1) * c.n_embd)?;
-        let pe = match self.bufs.get("emb") { Some(e) => self.gpu.get::<f32>(e, 0, nt * c.n_embd)?, None => vec![] };
+        let check = LayerBoundary::check_enabled();
         let nx = self.next.as_deref_mut().unwrap();
-        nx.gpu.put(&xs, &nx.x, 0)?;
-        if !pe.is_empty() { nx.gpu.put(&pe, &nx.bufs["emb"], 0)?; }
+        let boundary = self.boundary.as_mut().expect("split part without a layer boundary");
+        transfer_f32(boundary, self.gpu.as_ref(), &self.x, 0, nx.gpu.as_ref(), &nx.x, 0,
+                     nt * c.hc_n.max(1) * c.n_embd, &mut self.handoff, check)?;
+        if let Some(e) = self.bufs.get("emb") {
+            transfer_f32(boundary, self.gpu.as_ref(), e, 0, nx.gpu.as_ref(), &nx.bufs["emb"], 0,
+                         nt * c.n_embd, &mut self.handoff, check)?;
+        }
         let seq = nx.begin_seq();
         let steps: Vec<i32> = (0..nt).flat_map(|t| [(nx.pos + t) as i32, seq as i32]).collect();
         nx.gpu.put(&steps, &nx.step_buf, 0)?;
