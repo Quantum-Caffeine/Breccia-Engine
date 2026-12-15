@@ -338,7 +338,7 @@ expert on the CPU. With `--mtp 2 --tg 64`: 993 / 51.4 tok/s mapped, 899 / 48.2 w
 | `cannot read the device's gfx architecture; set STRATA_HIP_ARCH (e.g. gfx1201)` | Set `STRATA_HIP_ARCH`. |
 | `HIP backend needs wave32; <gfx> reports warp size 64` | Use `--backend vulkan`. |
 | `HIP device N: M device(s) present` | Pass a `--device` index that exists. |
-| `the hip backend runs one device: --device 0,1 needs cuda or vulkan` | Pass one index, or use CUDA or Vulkan. |
+| `the hip backend runs one device: --device 0,1 has 2 hip entries; a split needs at most one hip entry` | Pass one HIP index, or mix at most one HIP entry with CUDA or Vulkan (`0:hip,1:cuda`). |
 | `--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)` | Drop one of the two flags. |
 | `hiprtc (<gfx>): ...` and a compiler log | Open an issue with the full output. |
 | A fault that names no kernel | Rerun with `STRATA_HIP_SYNC=1`, or `STRATA_HIP_TRACE=1` if the process dies. |

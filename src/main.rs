@@ -6766,11 +6766,15 @@ mod flag_tests {
         // A per-device margin is read against the `device` of the same body.
         let two = e.with(&serde_json::json!({"device": "0,1", "vram_margin": "0:512,1:256"})).unwrap();
         assert_eq!((two.device_indices(), two.vram_margin), (vec![0, 1], vec!["0:512".to_string(), "1:256".to_string()]));
-        // Per-device backends parse through `/api/load`; an unknown kind and a multi-device HIP list are refused.
+        // Per-device backends parse through `/api/load`; an unknown kind and a multi-HIP list are refused, while a
+        // mixed list with one HIP entry is accepted (P3.1).
         let hip = e.with(&serde_json::json!({"device": "0:hip"})).unwrap();
         assert_eq!(hip.device_list(), "0:hip");
         assert_eq!(hip.device_indices(), vec![0]);
-        assert!(e.with(&serde_json::json!({"device": "0:hip,1:cuda"})).is_err());
+        let mixed = e.with(&serde_json::json!({"device": "0:hip,1:cuda"})).unwrap();
+        assert_eq!(mixed.device_list(), "0:hip,1:cuda");
+        assert_eq!(mixed.device_indices(), vec![0, 1]);
+        assert!(e.with(&serde_json::json!({"device": "0:hip,1:hip"})).is_err());
         #[derive(clap::Parser)]
         struct H { #[command(flatten)] e: super::Engine }
         let hip_default = <H as clap::Parser>::parse_from(["t", "--backend", "hip"]).e;
