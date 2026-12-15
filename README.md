@@ -164,11 +164,13 @@ Elle ne change pas les kernels ni le comportement d'inférence.
 ## StrataMix P1 — instrumentation et protocole de mesure
 
 Cette tranche ajoute l'instrumentation optionnelle par couche/device, le script de bench reproductible et le test de
-parité conditionné à un modèle et à un runtime GPU réels. Aucune mesure locale n'est revendiquée sans modèle/runtime.
+parité conditionné à un modèle et à un runtime GPU réels. Le 2026-12-15, le bench CUDA mono-GPU avec traces et le test
+`logits_parity` CUDA ont été exécutés sur RTX 4060 Ti avec le GGUF Qwen4-35B-A3B UD-Q6_K; CUDA+CUDA et HIP restent non
+mesurés (un seul GPU NVIDIA, runtime HIP absent).
 
 - [P1.1 — source, build et prérequis d'exécution](docs/P1.1-build-prerequisites.md)
 - [P1.3 — schéma des traces JSON](docs/P1.3-trace-schema.md)
-- [P1.4 — rapport de mesure CUDA+CUDA et HIP seul (non mesuré)](docs/P1.4-split-measurement.md)
+- [P1.4 — rapport de mesure (CUDA seul mesuré avec trace; CUDA+CUDA et HIP non mesurés)](docs/P1.4-split-measurement.md)
 - [P1.5 — test `logits_parity` et seuil](docs/P1.5-logits-parity.md)
 - Script de bench : [`bench/run.sh`](bench/run.sh)
 
