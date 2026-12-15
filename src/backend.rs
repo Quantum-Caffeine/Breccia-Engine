@@ -152,18 +152,25 @@ pub fn resolve_specs(specs: &[DeviceSpec], default_backend: Option<&str>) -> any
     Ok(kinds)
 }
 
-/// Validates a device list against the rules above without opening any device.
+/// Validates a device list without opening any device. `hip::Gpu` opens one device per process, so a multi-device
+/// list may contain at most one HIP entry: `--device 0,1` with `--backend hip` (or `0:hip,1:hip`) is refused, while a
+/// mixed split such as `0:hip,1:cuda` is accepted (P3.1). The cross-device handoff remains the existing host-memory
+/// path in `GpuModel::pass`; no mixed-hardware measurement is claimed here.
 pub fn validate_specs(specs: &[DeviceSpec], default_backend: Option<&str>) -> anyhow::Result<()> {
     let kinds = resolve_specs(specs, default_backend)?;
-    if specs.len() > 1 && kinds.iter().any(|k| *k == Some(BackendKind::Hip)) {
-        anyhow::bail!("the hip backend runs one device: --device {} needs cuda or vulkan", specs.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","));
+    let hip = kinds.iter().filter(|k| **k == Some(BackendKind::Hip)).count();
+    if specs.len() > 1 && hip > 1 {
+        anyhow::bail!(
+            "the hip backend runs one device: --device {} has {hip} hip entries; a split needs at most one hip entry (such as 0:hip,1:cuda)",
+            specs.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",")
+        );
     }
     Ok(())
 }
 
-/// Refuses a `--device` list with several indices on the HIP backend: `hip::Gpu` opens one device per process
-/// (`hipSetDevice` is per-thread, so every thread that calls into a `Gpu` reselects its card), so a split over two
-/// cards would run both layers on the first one.
+/// Refuses a bare `--device` list with several indices on the HIP backend (at most one HIP device per list; see
+/// [`validate_specs`]): `hip::Gpu` opens one device per process (`hipSetDevice` is per-thread, so every thread that
+/// calls into a `Gpu` reselects its card), so two HIP entries are not a supported split.
 pub fn check_devices(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<()> {
     let specs: Vec<_> = devices.iter().map(|&d| DeviceSpec::bare(d)).collect();
     validate_specs(&specs, kind)
@@ -1045,11 +1052,17 @@ mod tests {
     #[test]
     fn device_specs_validate_the_hip_single_device_limit() {
         let specs = |s: &str| DeviceSpec::parse_list(s).unwrap();
-        // HIP is single-device until P3, whether it comes from --backend or from `:hip`.
+        // One HIP device is accepted, alone or in a mixed split with a non-HIP backend (P3.1).
         assert!(validate_specs(&specs("0:hip"), None).is_ok());
+        assert!(validate_specs(&specs("0:hip,1:cuda"), None).is_ok());
+        assert!(validate_specs(&specs("0:cuda,1:hip"), None).is_ok());
+        assert!(validate_specs(&specs("0:hip,1:vulkan"), None).is_ok());
+        assert!(validate_specs(&specs("0:hip,1"), Some("cuda")).is_ok());
+        // Two HIP entries stay refused, whether they come from --backend or from `:hip`.
         assert!(validate_specs(&specs("0,1"), Some("hip")).is_err());
-        assert!(validate_specs(&specs("0:hip,1:cuda"), None).is_err());
-        assert!(validate_specs(&specs("0:cuda,1:hip"), None).is_err());
+        assert!(validate_specs(&specs("0:hip,1:hip"), None).is_err());
+        assert!(validate_specs(&specs("0:hip,1"), Some("hip")).is_err());
+        assert!(validate_specs(&specs("0:hip,1:cuda,2:hip"), None).is_err());
         // Multi-device CUDA, Vulkan and a CUDA+Vulkan mix stay accepted.
         assert!(validate_specs(&specs("0,1"), Some("cuda")).is_ok());
         assert!(validate_specs(&specs("0:cuda,1:cuda"), None).is_ok());
@@ -1062,8 +1075,8 @@ mod tests {
     #[test]
     fn runtime_registry_validates_before_opening_any_device() {
         let specs = |s: &str| DeviceSpec::parse_list(s).unwrap();
-        // These all fail in resolve_specs, before any driver call: no GPU is needed to run this test.
-        assert!(RuntimeRegistry::open(None, &specs("0:hip,1:cuda")).is_err());
+        // These all fail in resolve_specs/validate_specs, before any driver call: no GPU is needed to run this test.
+        assert!(RuntimeRegistry::open(None, &specs("0:hip,1:hip")).is_err());
         assert!(RuntimeRegistry::open(Some("hip"), &specs("0,1")).is_err());
         assert!(RuntimeRegistry::open(Some("bogus"), &specs("0")).is_err());
         assert!(RuntimeRegistry::open(None, &[]).is_err());

@@ -183,6 +183,16 @@ matérielle mixte n'est disponible.
 
 - [P2 — DeviceSpec et compatibilité backend](docs/P2-device-spec.md)
 
+## StrataMix P3 — préparation HIP et DeviceSpec mixte
+
+Cette tranche vérifie HIP/ROCm sous Windows, documente les devices AMD visibles et le probe C++ minimal, puis
+assouplit le guard HIP pour admettre un `DeviceSpec` mixte avec une seule entrée HIP (`0:hip,1:cuda`). Le split
+multi-HIP reste refusé et le transport par mémoire hôte/la mesure mixte restent en P3.2 ; aucune mesure matérielle
+mixte n'est disponible.
+
+- [P3.1 — probe HIP/ROCm Windows et guard mixte](docs/P3.1-hip-windows-probe.md)
+- Probe : [`tools/hip_probe.cpp`](tools/hip_probe.cpp)
+
 ## Development
 
 ```bash
