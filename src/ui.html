@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StrataMix — Suivi local</title>
+<style>
+  :root { color-scheme: dark; --bg:#11161d; --panel:#18212b; --line:#2b3948; --text:#e6edf3; --muted:#9aa8b6; --accent:#4ea1ff; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; }
+  header { padding:16px 22px; border-bottom:1px solid var(--line); display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+  h1 { margin:0; font-size:22px; }
+  h2 { margin:0 0 10px; font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); }
+  main { max-width:1500px; margin:0 auto; padding:18px; display:grid; gap:16px; grid-template-columns: 1.15fr .85fr; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; min-width:0; }
+  .full { grid-column:1 / -1; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:end; }
+  .field { display:flex; flex-direction:column; gap:4px; flex:1 1 170px; min-width:120px; }
+  label { color:var(--muted); font-size:12px; }
+  input, select, textarea, button { font:inherit; color:var(--text); background:#0d131a; border:1px solid var(--line); border-radius:5px; padding:7px 8px; }
+  input[type=checkbox] { width:auto; }
+  textarea { width:100%; min-height:90px; resize:vertical; }
+  button { cursor:pointer; background:#1d2b3a; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:#1f4f7d; border-color:#2e6da4; }
+  button.danger { background:#5a2226; border-color:#8a343a; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .badge { padding:3px 9px; border-radius:999px; border:1px solid var(--line); font-size:12px; }
+  .badge.running { color:#9bd1ff; border-color:#2e6da4; }
+  .badge.finished { color:#7ee787; border-color:#2f6f3a; }
+  .badge.failed { color:#ff9b95; border-color:#8a343a; }
+  .badge.stopped { color:#e3b341; border-color:#7a5a1a; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { border-bottom:1px solid var(--line); padding:5px 6px; text-align:left; vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  .muted { color:var(--muted); }
+  .error { color:#ffb4ae; background:#351a1d; border:1px solid #7a2d33; border-radius:5px; padding:8px; white-space:pre-wrap; }
+  pre { background:#0b1016; border:1px solid var(--line); border-radius:5px; padding:9px; overflow:auto; max-height:280px; margin:8px 0 0; white-space:pre-wrap; word-break:break-word; }
+  .split { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  @media (max-width: 1050px) { main, .split { grid-template-columns:1fr; } }
+  .small { font-size:12px; }
+  .scroll { max-height:330px; overflow:auto; }
+  .nowrap { white-space:nowrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>StrataMix — Suivi local</h1>
+  <span id="status" class="badge idle">idle</span>
+  <span id="pid" class="muted small"></span>
+  <span id="elapsed" class="muted small"></span>
+  <span class="muted small">Aucun benchmark n'est lancé sans clic explicite sur « Lancer le benchmark ».</span>
+</header>
+<main>
+  <section>
+    <h2>1. Devices HIP / CUDA</h2>
+    <div class="row"><button id="refreshDevices">Rafraîchir l'inventaire</button><span id="deviceNote" class="muted small"></span></div>
+    <div id="devices"></div>
+  </section>
+
+  <section>
+    <h2>2. Modèle GGUF et Engram/PLE optionnel</h2>
+    <div class="row">
+      <div class="field"><label for="model">Modèle GGUF (premier shard)</label><input id="model" list="modelList" placeholder="chemin/vers/modele-00001-of-00002.gguf"></div>
+      <datalist id="modelList"></datalist>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <div class="field"><label for="ple">Engram / PLE GGUF optionnel</label><input id="ple" list="modelList" placeholder="optionnel"></div>
+      <div class="field" style="flex:0 0 auto"><label>&nbsp;</label><button id="inspect">Inspecter les GGUF</button></div>
+    </div>
+    <div id="inspectResult"></div>
+  </section>
+
+  <section class="full">
+    <h2>3. Configuration du run</h2>
+    <div class="row">
+      <div class="field" style="flex:1 1 230px"><label for="device">Devices (--device)</label><input id="device" value="0" placeholder="1:hip,0:cuda"></div>
+      <div class="field"><label for="backend">Backend par défaut (optionnel)</label><input id="backend" placeholder="cuda / hip / vulkan"></div>
+      <div class="field"><label for="split">Frontière / parts de couches (--split)</label><input id="split" placeholder="ex. 30,70"></div>
+      <div class="field"><label for="chunk">Chunk prefill (--chunk)</label><input id="chunk" placeholder="défaut, 512, 4096, dynamic"></div>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <div class="field"><label for="ctx">ctx</label><input id="ctx" type="number" min="1" value="4096"></div>
+      <div class="field"><label for="vramMargin">Marge VRAM MB (--vram-margin)</label><input id="vramMargin" value="512"></div>
+      <div class="field"><label for="pp">pp (longueurs prefill)</label><input id="pp" value="512,4096"></div>
+      <div class="field"><label for="tg">tg (tokens decode)</label><input id="tg" type="number" min="1" value="128"></div>
+      <div class="field"><label for="reps">reps</label><input id="reps" type="number" min="1" value="3"></div>
+      <div class="field"><label for="label">Label sortie (target/p1-bench/…)</label><input id="label" placeholder="ui-<horodatage>"></div>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label class="small"><input id="trace" type="checkbox"> Activer les traces par couche/device (diagnostic, ralentit et fausse les débits)</label>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button id="planBtn">Prévisualiser le plan</button>
+      <button id="launchBtn" class="primary">Lancer le benchmark</button>
+      <button id="stopBtn" class="danger">Arrêter</button>
+    </div>
+    <div id="planBox"></div>
+    <div id="errorBox"></div>
+  </section>
+
+  <section>
+    <h2>4. Progression et logs en direct</h2>
+    <div id="progress" class="small"></div>
+    <pre id="logs">Aucun run lancé.</pre>
+  </section>
+
+  <section>
+    <h2>5. Traces par couche/device</h2>
+    <div id="traceSummary" class="muted small">Aucune trace (activez l'option traces pour un run instrumenté).</div>
+    <div class="scroll"><table id="traceTable"><thead><tr><th>#</th><th>kind</th><th>phase</th><th>backend</th><th>device</th><th>layer</th><th>pp/rep</th><th>wall ms</th><th>gpu ms</th><th>sync ms</th><th>copy ms</th></tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section class="full">
+    <h2>6. Résultats et exports</h2>
+    <div id="exports" class="small muted"></div>
+    <div id="resultBox"></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let current = null;
+let pollTimer = null;
+
+function collect() {
+  return {
+    model: $('model').value,
+    ple: $('ple').value,
+    device: $('device').value,
+    backend: $('backend').value,
+    split: $('split').value,
+    chunk: $('chunk').value,
+    ctx: Number($('ctx').value),
+    vram_margin: $('vramMargin').value,
+    pp: $('pp').value,
+    tg: Number($('tg').value),
+    reps: Number($('reps').value),
+    trace: $('trace').checked,
+    label: $('label').value,
+  };
+}
+
+function fill(cfg) {
+  if (!cfg) return;
+  for (const [id, key] of [['model','model'],['ple','ple'],['device','device'],['backend','backend'],['split','split'],['chunk','chunk'],['vramMargin','vram_margin'],['pp','pp'],['label','label']]) {
+    if (cfg[key] !== undefined && $(id).value === '') $(id).value = cfg[key];
+  }
+  if (cfg.ctx) $('ctx').value = cfg.ctx;
+  if (cfg.tg) $('tg').value = cfg.tg;
+  if (cfg.reps) $('reps').value = cfg.reps;
+  $('trace').checked = !!cfg.trace;
+}
+
+async function api(path, method = 'GET', body = null) {
+  const opt = { method, headers: {} };
+  if (body !== null) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
+  const r = await fetch(path, opt);
+  let data = null;
+  try { data = await r.json(); } catch (_) {}
+  if (!r.ok) throw new Error((data && (data.error || data.message)) || ('HTTP ' + r.status));
+  return data;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function fmtBytes(n) {
+  if (!n) return '0';
+  const gib = n / (1024 ** 3);
+  return gib >= 1 ? gib.toFixed(2) + ' GiB' : (n / (1024 ** 2)).toFixed(0) + ' MiB';
+}
+
+function renderDevices(data) {
+  const d = (data && data.devices) || {};
+  const rows = [];
+  for (const kind of ['hip', 'cuda']) {
+    const list = d[kind] || [];
+    if (!list.length) rows.push(`<tr><td>${kind}</td><td colspan="6" class="muted">${esc((d.errors && d.errors[kind]) ? d.errors[kind] : 'aucun device détecté')}</td></tr>`);
+    for (const x of list) {
+      rows.push(`<tr><td>${kind}</td><td>${esc(x.index)}</td><td>${esc(x.name)}</td><td>${esc(x.arch)}</td><td>${fmtBytes(x.vram_free_bytes)} / ${fmtBytes(x.vram_total_bytes)}</td><td>${esc(x.version)}</td><td>${esc(x.error)}</td></tr>`);
+    }
+  }
+  $('devices').innerHTML = `<table><thead><tr><th>backend</th><th>index</th><th>nom</th><th>architecture</th><th>VRAM libre / totale</th><th>versions</th><th>erreur</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
+  $('deviceNote').textContent = d.unix_time ? `inventaire mis à jour (${new Date(d.unix_time * 1000).toLocaleTimeString()}) — aucune allocation de modèle` : '';
+}
+
+async function refreshDevices(force = false) {
+  try {
+    const data = await api('/api/devices' + (force ? '?refresh=1' : ''));
+    renderDevices(data);
+  } catch (e) { $('devices').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+}
+
+async function refreshModels() {
+  try {
+    const data = await api('/api/models');
+    const dl = $('modelList');
+    dl.innerHTML = (data.models || []).map(m => `<option value="${esc(m.path)}">${esc(m.name)}</option>`).join('');
+    if (data.dir) $('deviceNote').textContent = `dossier modèles: ${data.dir}`;
+  } catch (_) {}
+}
+
+async function inspect() {
+  $('inspectResult').innerHTML = '<p class="muted">Lecture des en-têtes GGUF…</p>';
+  try {
+    const data = await api('/api/inspect', 'POST', { model: $('model').value, ple: $('ple').value });
+    $('inspectResult').innerHTML = `<pre>${esc(JSON.stringify(data, null, 2))}</pre>`;
+  } catch (e) { $('inspectResult').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+}
+
+async function previewPlan() {
+  $('planBox').innerHTML = '';
+  try {
+    const data = await api('/api/plan', 'POST', collect());
+    const p = data.plan;
+    $('planBox').innerHTML = `<pre>${esc(JSON.stringify(p, null, 2))}</pre>`;
+    $('errorBox').innerHTML = '';
+  } catch (e) { $('errorBox').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+}
+
+async function launch() {
+  if (!confirm('Lancer le benchmark GPU avec cette configuration ?')) return;
+  try {
+    const data = await api('/api/launch', 'POST', collect());
+    $('planBox').innerHTML = `<pre>${esc(JSON.stringify(data.plan, null, 2))}</pre>`;
+    $('errorBox').innerHTML = '';
+  } catch (e) { $('errorBox').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+}
+
+async function stop() {
+  try { await api('/api/stop', 'POST', {}); }
+  catch (e) { $('errorBox').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+}
+
+function renderResult(res) {
+  if (!res) { $('resultBox').innerHTML = ''; return; }
+  const rows = (res.results || []).map(r => `<tr><td>${r.pp}</td><td>${r.prefill_tok_s.mean} (${r.prefill_tok_s.min}–${r.prefill_tok_s.max})</td><td>${r.decode_tok_s.mean} (${r.decode_tok_s.min}–${r.decode_tok_s.max})</td></tr>`).join('');
+  const expert = res.expert ? `<p class="small muted">Experts: ${res.expert.resident}/${res.expert.total} résidents, hit ${res.expert.hit_rate_pct}%, swaps ${res.expert.swaps}</p>` : '';
+  $('resultBox').innerHTML = `<table><thead><tr><th>pp</th><th>prefill tok/s (mean/min–max)</th><th>decode tok/s (mean/min–max)</th></tr></thead><tbody>${rows}</tbody></table>${expert}`;
+}
+
+function renderTrace(events) {
+  const tbody = document.querySelector('#traceTable tbody');
+  if (!events || !events.length) { tbody.innerHTML = ''; return; }
+  tbody.innerHTML = events.slice(-200).map(e => `<tr><td>${esc(e.seq)}</td><td>${esc(e.kind)}</td><td>${esc(e.phase)}</td><td>${esc(e.backend)}</td><td>${esc(e.device)}</td><td>${esc(e.layer)}</td><td>${esc(e.pp)}${e.rep !== undefined ? '/' + esc(e.rep) : ''}</td><td>${esc(e.wall_ms)}</td><td>${esc(e.gpu_ms)}</td><td>${esc(e.sync_ms)}</td><td>${esc(e.copy_ms)}</td></tr>`).join('');
+}
+
+function renderState(st) {
+  current = st;
+  const status = $('status');
+  status.textContent = st.status;
+  status.className = 'badge ' + st.status;
+  $('pid').textContent = st.pid ? `PID ${st.pid}` : '';
+  const start = st.started_at ? new Date(st.started_at * 1000).toLocaleTimeString() : '';
+  const end = st.finished_at ? new Date(st.finished_at * 1000).toLocaleTimeString() : '';
+  $('elapsed').textContent = start ? `${start}${end ? ' → ' + end : ''}` : '';
+  $('launchBtn').disabled = st.status === 'running' || st.status === 'stopping';
+  $('stopBtn').disabled = !(st.status === 'running' || st.status === 'stopping');
+  $('errorBox').innerHTML = st.error ? `<div class="error">${esc(st.error)}</div>` : '';
+  const logs = (st.logs || []).join('\n');
+  $('logs').textContent = logs || 'Aucun log.';
+  const ev = (st.events || []).slice(-60).map(e => e.line || JSON.stringify(e)).join('\n');
+  $('progress').textContent = ev;
+  $('traceSummary').textContent = `Événements trace reçus: ${st.trace_count || 0} (affichage des 200 derniers)`;
+  renderTrace(st.trace || []);
+  renderResult(st.result);
+  $('exports').textContent = st.out_dir ? `Sorties: ${st.out_dir} | JSON: ${st.json_out || ''} | trace: ${st.trace_json || ''} | flux trace: ${st.trace_stream || ''}` : '';
+}
+
+async function pollState() {
+  try { renderState(await api('/api/state')); } catch (_) {}
+}
+
+function connectEvents() {
+  if (!window.EventSource) { pollTimer = setInterval(pollState, 1000); return; }
+  const es = new EventSource('/api/events');
+  es.addEventListener('state', ev => { try { renderState(JSON.parse(ev.data)); } catch (_) {} });
+  es.onerror = () => { if (!pollTimer) pollTimer = setInterval(pollState, 1000); };
+}
+
+$('refreshDevices').onclick = () => refreshDevices(true);
+$('inspect').onclick = inspect;
+$('planBtn').onclick = previewPlan;
+$('launchBtn').onclick = launch;
+$('stopBtn').onclick = stop;
+refreshDevices(false);
+refreshModels();
+pollState();
+connectEvents();
+</script>
+</body>
+</html>

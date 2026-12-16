@@ -24,7 +24,7 @@ REPS=3
 CTX=
 OUT=
 LABEL=
-BIN=${STRATA_BIN:-$ROOT/target/release/rustingstrata}
+BIN=${STRATA_BIN:-$ROOT/target/release/rustingstrata} # repository-local target (see docs/BUILD-PATH.md)
 TRACE=${STRATA_TRACE:-0}
 
 usage() {

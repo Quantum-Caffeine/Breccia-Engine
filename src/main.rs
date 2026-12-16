@@ -1958,6 +1958,18 @@ enum Cmd {
         #[command(flatten)]
         engine: Engine,
     },
+    /// Local live-tracking UI for device inventory, plan preview and benchmark runs (127.0.0.1 by default). It never
+    /// launches a benchmark without an explicit POST /api/launch from the page.
+    Ui {
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        addr: String,
+        /// Optional folder whose GGUF models are offered in the page (same listing as `serve --models-dir`).
+        #[arg(long)]
+        models_dir: Option<PathBuf>,
+        /// Open the page in the default browser after printing the URL.
+        #[arg(long)]
+        open: bool,
+    },
     /// Benchmark a budgeted search over prefill chunk, MTP drafts and the short-prompt threshold on this machine,
     /// and write the best point to the model's calibration file, which later runs read unless flags override.
     Calibrate {
@@ -2374,6 +2386,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if u.models.is_empty() { println!("no requests recorded yet in {}", f.display()); }
             else { print!("{}", u.table()); println!("({})", f.display()); }
         }
+        Cmd::Ui { addr, models_dir, open } => rusting_strata::ui::run(&addr, models_dir, open)?,
         Cmd::Update { check } => rusting_strata::update::run(check)?,
         Cmd::Info { model } => {
             let g = Gguf::open(&model)?;
@@ -2690,20 +2703,27 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let m = engine.load_inference_model(&g, aux_g.as_ref())?;
             let tok = Tokenizer::from_gguf(&g)?;
             let mut r = engine.runner(&m, &model)?;
+            let bench_progress = std::env::var_os("STRATA_BENCH_PROGRESS").is_some();
             let mut results = Vec::with_capacity(pp.len());
             for n in pp {
                 let ids = prose(&tok, n)?;
                 let (mut p, mut d) = (Vec::new(), Vec::new());
                 for rep in 0..reps {
                     r.reset()?;
+                    if bench_progress { say!("bench progress: pp {n} rep {rep} stage prefill"); }
                     if trace_on { rusting_strata::trace::context(Some(n), Some(rep), Some("prefill")); }
                     let t = Instant::now();
                     let l = r.prefill(&ids)?;
-                    p.push(n as f64 / t.elapsed().as_secs_f64());
+                    let prefill_tok_s = n as f64 / t.elapsed().as_secs_f64();
+                    p.push(prefill_tok_s);
+                    if bench_progress { say!("bench progress: pp {n} rep {rep} prefill done {:.1} tok/s", prefill_tok_s); }
                     if trace_on { rusting_strata::trace::context(Some(n), Some(rep), Some("decode")); }
+                    if bench_progress { say!("bench progress: pp {n} rep {rep} stage decode"); }
                     let t = Instant::now();
                     let k = decode(&mut r, &tok, engine.mtp() > 0, &mut Sampler::greedy(), l, tg, None, &mut |_| Ok(false))?.0.len();
-                    d.push(k as f64 / t.elapsed().as_secs_f64());
+                    let decode_tok_s = k as f64 / t.elapsed().as_secs_f64();
+                    d.push(decode_tok_s);
+                    if bench_progress { say!("bench progress: pp {n} rep {rep} decode done {:.1} tok/s", decode_tok_s); }
                 }
                 let (prefill, decode_stat) = (Stat::of(&p), Stat::of(&d));
                 println!("pp {n:6}: prefill {} tok/s | tg {tg}: decode {} tok/s", prefill.text(), decode_stat.text());

@@ -30,6 +30,7 @@ pub mod cpu_moe;
 pub mod expert_cache;
 pub mod cpu_worker;
 pub mod serve;
+pub mod ui;
 pub mod chat;
 pub mod vision;
 pub mod hf;

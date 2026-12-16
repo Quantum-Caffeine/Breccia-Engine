@@ -1,2 +1,5 @@
 [build]
 rustflags = ["-C", "target-cpu=native"]
+# Keep build artifacts inside this repository even when CARGO_HOME's global config sets another target-dir.
+# See docs/BUILD-PATH.md.
+target-dir = "target"
