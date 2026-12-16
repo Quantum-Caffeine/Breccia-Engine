@@ -778,6 +778,46 @@ fn nr_block(n: usize) -> u32 { if n <= 128 { 128 } else { 256 } }
 
 pub(crate) fn kname(prefix: &str, ty: GgmlType) -> String { format!("{prefix}_{}", ty.name().to_lowercase()) }
 
+/// Lightweight CUDA inventory for the local UI: device count, names, compute capabilities, VRAM and versions.
+/// Opens a primary context per device (no kernel compilation, no model load). Returns an error when the driver is
+/// absent; individual device failures are reported in `DeviceInfo::error`.
+pub fn inventory() -> anyhow::Result<Vec<crate::backend::DeviceInfo>> {
+    if !unsafe { sys::is_culib_present() } {
+        bail!("no NVIDIA driver ({})", if cfg!(windows) { "nvcuda.dll" } else { "libcuda.so" });
+    }
+    result::init().context("CUDA init")?;
+    let count = result::device::get_count().context("cuDeviceGetCount")? as usize;
+    let driver = {
+        let mut v = 0;
+        (unsafe { sys::cuDriverGetVersion(&mut v) } == sys::CUresult::CUDA_SUCCESS)
+            .then(|| format!("CUDA driver {}.{}", v / 1000, (v % 1000) / 10))
+    };
+    let nvrtc = nvrtc::version().map(|(maj, min)| format!("NVRTC {maj}.{min}"));
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut info = crate::backend::DeviceInfo {
+            backend: "cuda".into(), index: i, name: String::new(), arch: String::new(),
+            vram_free_bytes: 0, vram_total_bytes: 0,
+            version: [driver.clone(), nvrtc.clone()].into_iter().flatten().collect::<Vec<_>>().join(", ").into(),
+            error: None,
+        };
+        if info.version.as_deref() == Some("") { info.version = None; }
+        match CudaContext::new(i) {
+            Ok(ctx) => {
+                info.name = ctx.name().unwrap_or_default();
+                let (maj, min) = ctx.compute_capability().unwrap_or((0, 0));
+                info.arch = format!("sm_{maj}{min}");
+                let (free, total) = ctx.mem_get_info().unwrap_or((0, 0));
+                info.vram_free_bytes = free as u64;
+                info.vram_total_bytes = total as u64;
+            }
+            Err(e) => info.error = Some(format!("{e}")),
+        }
+        out.push(info);
+    }
+    Ok(out)
+}
+
 /// The UUID of every CUDA device in CUDA's order, the order `Gpu::new` counts in: `None` for a device the driver
 /// gives none for, empty when CUDA does not load. No context is created. NVIDIA's Vulkan driver reports the same 16
 /// bytes as `deviceUUID` (NVIDIA's simpleVulkan sample picks its CUDA device by comparing the two), so `Vk::new`

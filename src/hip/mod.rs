@@ -457,6 +457,46 @@ impl Gpu {
         }
         Ok(())
     }
+    /// Lightweight HIP inventory for the local UI: devices, names, `gfx` architectures, VRAM and versions.
+    /// Loads the runtime and queries properties; it does not compile kernels or load a model.
+    pub fn inventory() -> anyhow::Result<Vec<crate::backend::DeviceInfo>> {
+        let hip = ffi::Hip::open()?;
+        hip.check(unsafe { (hip.init)(0) }, "hipInit")?;
+        let mut n = 0;
+        hip.check(unsafe { (hip.device_count)(&mut n) }, "hipGetDeviceCount")?;
+        let runtime = hip.runtime_version.and_then(|f| {
+            let mut v = 0;
+            (unsafe { f(&mut v) } == ffi::HIP_SUCCESS).then(|| format!("HIP runtime {v}"))
+        });
+        let rtc = ffi::Rtc::get().ok().map(|r| {
+            let (maj, min) = r.version();
+            format!("hiprtc {maj}.{min}")
+        });
+        let mut out = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let mut info = crate::backend::DeviceInfo {
+                backend: "hip".into(), index: i as usize, name: hip.device_name(i),
+                arch: hip.arch(i).unwrap_or_else(|_| "unknown".into()),
+                vram_free_bytes: 0, vram_total_bytes: 0,
+                version: [runtime.clone(), rtc.clone()].into_iter().flatten().collect::<Vec<_>>().join(", ").into(),
+                error: None,
+            };
+            if info.version.as_deref() == Some("") { info.version = None; }
+            let mut free = 0usize;
+            let mut total = 0usize;
+            if let Err(e) = hip.check(unsafe { (hip.set_device)(i) }, "hipSetDevice")
+                .and_then(|_| hip.check(unsafe { (hip.mem_get_info)(&mut free, &mut total) }, "hipMemGetInfo"))
+            {
+                info.error = Some(format!("{e}"));
+            } else {
+                info.vram_free_bytes = free as u64;
+                info.vram_total_bytes = total as u64;
+            }
+            out.push(info);
+        }
+        Ok(out)
+    }
+
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && crate::cuda::llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");

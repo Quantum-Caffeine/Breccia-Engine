@@ -7,6 +7,7 @@
 
 use crate::backend::Backend;
 use serde::Serialize;
+use std::io::Write;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,6 +15,36 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 static PATH: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| {
     Mutex::new(std::env::var("STRATA_TRACE_JSON").ok().map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()))
 });
+
+/// Optional live NDJSON stream (`STRATA_TRACE_STREAM`), used by the local UI to display layer/device events while a
+/// benchmark runs. The final `strata.trace.v1` document still goes to `STRATA_TRACE_JSON`/`--trace-json`.
+static STREAM_PATH: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| {
+    Mutex::new(std::env::var("STRATA_TRACE_STREAM").ok().map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()))
+});
+static STREAM_FILE: LazyLock<Mutex<Option<std::fs::File>>> = LazyLock::new(|| Mutex::new(None));
+
+fn append_stream(event: &Event) {
+    let path = STREAM_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(path) = path else { return };
+    let mut guard = STREAM_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let p = Path::new(&path);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() { let _ = std::fs::create_dir_all(parent); }
+        }
+        match std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            Ok(f) => *guard = Some(f),
+            Err(_) => return,
+        }
+    }
+    if let Ok(mut line) = serde_json::to_string(event) {
+        line.push('\n');
+        if let Some(f) = guard.as_mut() {
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.flush();
+        }
+    }
+}
 
 pub fn on() -> bool {
     PATH.lock().unwrap_or_else(|e| e.into_inner()).is_some()
@@ -84,11 +115,14 @@ pub fn layer(phase: &'static str, first: usize, part_layers: usize, layer: usize
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let seq = st.events.len() as u64 + 1;
     let (pp, rep, stage) = (st.pp, st.rep, st.stage.clone());
-    st.events.push(Event {
+    let event = Event {
         seq, kind: "layer", phase, backend: backend_name, device, part_first_layer: first, part_layers,
         layer: Some(layer), layer_count, tokens, wall_ms: ms(wall), gpu_ms: ms(gpu), sync_ms: ms(sync),
         copy_ms: 0.0, pp, rep, stage,
-    });
+    };
+    st.events.push(event.clone());
+    drop(st);
+    append_stream(&event);
 }
 
 /// Record the boundary between two parts of a device split: `wall` is the part's forward plus sync, `sync` is
@@ -100,11 +134,14 @@ pub fn split(phase: &'static str, first: usize, part_layers: usize, tokens: usiz
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let seq = st.events.len() as u64 + 1;
     let (pp, rep, stage) = (st.pp, st.rep, st.stage.clone());
-    st.events.push(Event {
+    let event = Event {
         seq, kind: "split", phase, backend: backend_name, device, part_first_layer: first, part_layers,
         layer: None, layer_count: part_layers, tokens, wall_ms: ms(wall), gpu_ms: 0.0, sync_ms: ms(sync),
         copy_ms: ms(copy), pp, rep, stage,
-    });
+    };
+    st.events.push(event.clone());
+    drop(st);
+    append_stream(&event);
 }
 
 fn record(events: &[Event], unix_time: u64) -> serde_json::Value {

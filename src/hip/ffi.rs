@@ -267,6 +267,8 @@ pub struct Hip {
     pub launch: unsafe extern "C" fn(Func, u32, u32, u32, u32, u32, u32, u32, Stream, *mut *mut c_void, *mut *mut c_void) -> c_int,
     pub func_set_attribute: unsafe extern "C" fn(*const c_void, c_int, c_int) -> c_int,
     pub error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+    /// `hipRuntimeGetVersion` is optional: older/trimmed runtimes may omit it.
+    pub runtime_version: Option<unsafe extern "C" fn(*mut c_int) -> c_int>,
     _lib: Library,
 }
 
@@ -338,6 +340,7 @@ impl Hip {
             launch: g!("hipModuleLaunchKernel"),
             func_set_attribute: g!("hipFuncSetAttribute"),
             error_string: g!("hipGetErrorString"),
+            runtime_version: unsafe { Self::sym(&lib, "hipRuntimeGetVersion") },
             _lib: lib,
         })
     }

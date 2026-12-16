@@ -3,6 +3,7 @@
 
 use crate::quant::GgmlType;
 use crate::weights::Tensor;
+use serde::Serialize;
 use std::any::Any;
 
 /// Blocks per head in decode attention (positions split across them). Scratch sizes depend on it.
@@ -174,6 +175,21 @@ pub fn validate_specs(specs: &[DeviceSpec], default_backend: Option<&str>) -> an
 pub fn check_devices(kind: Option<&str>, devices: &[usize]) -> anyhow::Result<()> {
     let specs: Vec<_> = devices.iter().map(|&d| DeviceSpec::bare(d)).collect();
     validate_specs(&specs, kind)
+}
+
+/// A GPU device as reported by a backend inventory query (used by the local UI). No model is loaded.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeviceInfo {
+    pub backend: String,
+    pub index: usize,
+    pub name: String,
+    pub arch: String,
+    pub vram_free_bytes: u64,
+    pub vram_total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// An opened device and the spec it came from.
