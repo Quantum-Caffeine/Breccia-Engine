@@ -5839,6 +5839,62 @@ impl AnthStream {
     }
 }
 
+/// Periodic live line for a `serve` chat request. The request loop blocks inside the model, so a reader would only
+/// see the initial `request:` line; this thread logs the prefill chunk and decode progress from `serve::Stats`.
+fn spawn_serve_progress(
+    stats: std::sync::Arc<std::sync::Mutex<serve::Stats>>,
+    model: String,
+    ctx: usize,
+    chunk: usize,
+) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let interval = std::env::var("STRATA_SERVE_PROGRESS_INTERVAL").ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|s| *s > 0.0)
+        .map(Duration::from_secs_f64)
+        .unwrap_or(Duration::from_secs(5));
+    let handle = std::thread::spawn(move || {
+        let started = Instant::now();
+        loop {
+            let mut slept = Duration::ZERO;
+            while slept < interval {
+                if stop2.load(Relaxed) { return; }
+                std::thread::sleep(Duration::from_millis(100));
+                slept += Duration::from_millis(100);
+            }
+            if stop2.load(Relaxed) { return; }
+            let (phase, prompt, read, rate, chunk_now, chunk_index, chunks_total, eta, elapsed, decode, experts) = {
+                let mut st = stats.lock().unwrap_or_else(|e| e.into_inner());
+                if st.busy == 0 && st.state == "idle" { continue; }
+                st.refresh_live();
+                (
+                    st.state, st.live_prompt, st.live_prompt_read, st.live_prefill_tok_s,
+                    st.live_chunk, st.live_chunk_index, st.live_chunks_total,
+                    st.live_eta_s, st.live_elapsed_s, st.live_tokens, st.experts,
+                )
+            };
+            let chunk_now = if chunk_now > 0 { chunk_now } else { chunk };
+            let mut reasons: Vec<&str> = Vec::new();
+            if phase == "reading" && chunk_now > 0 && prompt > chunk_now { reasons.push("prompt_multi_chunk"); }
+            if phase == "reading" && chunk_now == 0 { reasons.push("chunk_unknown"); }
+            if phase == "reading" && prompt > 0 && read == 0 { reasons.push("no_chunk_done_yet"); }
+            if let Some((hits, misses)) = experts {
+                if misses > 0 && misses >= hits / 4 { reasons.push("experts_offloaded_or_missing"); }
+            }
+            if phase == "generating" { reasons.push("decode"); }
+            let eta_s = eta.map(|v| format!("{v:.1}")).unwrap_or_else(|| "?".into());
+            say!(
+                "serve progress: phase={phase} model={model} ctx={ctx} chunk={chunk_now} chunk_index={chunk_index}/{chunks_total} \
+                 read={read}/{prompt} rate={rate:.1} tok/s elapsed={elapsed:.1}s eta={eta_s}s decode_tokens={decode} \
+                 req_elapsed={:.1}s experts={:?} reason={}",
+                started.elapsed().as_secs_f64(), experts, if reasons.is_empty() { "none".to_string() } else { reasons.join(",") }
+            );
+        }
+    });
+    (stop, handle)
+}
+
 fn format_done_line(key_name: &str, last: &serve::Last, experts: &str, drafts: &str) -> String {
     let decode_s = last.decode_ms / 1e3;
     let prefill_s = last.prefill_ms / 1e3;
@@ -6295,13 +6351,14 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if !matches!(r, Runner::Slot(_)) { start(&mut busy); }
             // Whether the prompt reached the model: a client that left while it waited in the queue is not logged.
             let mut prefilled = false;
+            let (progress_stop, progress_handle) = spawn_serve_progress(s.stats.clone(), name.to_string(), e.ctx, e.chunk());
             let res = (|| -> anyhow::Result<(Vec<u32>, bool)> {
                 let logits;
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
                 if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
                 let live_prompt_len = match &vision_prompt { Some((p, _)) => p.ids.len(), None => ids.len() };
-                s.stats.lock().unwrap().start_prefill(live_prompt_len);
+                s.stats.lock().unwrap().start_prefill_chunk(live_prompt_len, e.chunk());
                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
                     Some((p, keep)) => {
                         let input = image_input.as_ref().unwrap();
@@ -6354,6 +6411,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     Ok(hold.stopped)
                 })
             })();
+            progress_stop.store(true, Relaxed);
+            let _ = progress_handle.join();
             let draft_counts = match r { Runner::Gpu(g) => Some(g.drafts), _ => None };
             term::server_quality(hits(r), draft_counts);
             {

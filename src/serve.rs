@@ -904,6 +904,13 @@ pub struct Stats {
     pub live_prompt: usize,
     pub live_prompt_read: usize,
     pub live_prefill_tok_s: f64,
+    /// Chunk size used by the current prefill, 1-based chunk index and total chunks (`0` while unknown).
+    pub live_chunk: usize,
+    pub live_chunk_index: usize,
+    pub live_chunks_total: usize,
+    /// Elapsed time since the current prefill started and estimated remaining seconds (`None` while unknown).
+    pub live_elapsed_s: f64,
+    pub live_eta_s: Option<f64>,
     /// The engine's processed-token counter when the current prefill started (see `refresh_live`).
     #[serde(skip)]
     pub prefill_base: usize,
@@ -1095,6 +1102,7 @@ impl Default for Stats {
             device: String::new(), ctx: 0, ctx_train: None, slots: 0, own: false, efforts: Vec::new(),
             vram: None, ram_cap: None, experts: None, drafts: None, draft_kind: None, busy: 0, live_tokens: 0,
             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
+            live_chunk: 0, live_chunk_index: 0, live_chunks_total: 0, live_elapsed_s: 0.0, live_eta_s: None,
             prefill_base: 0, prefill_started: None,
             requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),
         }
@@ -1105,10 +1113,20 @@ impl Stats {
     /// A request starts prefilling `prompt` tokens: `reading` from now, with the engine's processed-token counter
     /// (which only counts chunks that reach the model, so prefix-cache hits are already excluded) as the origin.
     pub fn start_prefill(&mut self, prompt: usize) {
+        self.start_prefill_chunk(prompt, 0);
+    }
+
+    /// Like `start_prefill`, with the prefill chunk size when known, so readers can estimate the current chunk.
+    pub fn start_prefill_chunk(&mut self, prompt: usize, chunk: usize) {
         self.state = "reading";
         self.live_prompt = prompt;
         self.live_prompt_read = 0;
         self.live_prefill_tok_s = 0.0;
+        self.live_chunk = chunk;
+        self.live_chunk_index = if chunk > 0 && prompt > 0 { 1 } else { 0 };
+        self.live_chunks_total = if chunk > 0 { prompt.div_ceil(chunk) } else { 0 };
+        self.live_elapsed_s = 0.0;
+        self.live_eta_s = None;
         self.prefill_base = crate::term::prefilled_count();
         self.prefill_started = Some(std::time::Instant::now());
     }
@@ -1118,6 +1136,9 @@ impl Stats {
         self.state = "generating";
         self.live_prompt_read = processed.min(self.live_prompt);
         self.live_prefill_tok_s = if secs > 0.0 { processed as f64 / secs } else { 0.0 };
+        self.live_elapsed_s = secs;
+        self.live_eta_s = Some(0.0);
+        self.live_chunk_index = self.live_chunks_total;
         self.prefill_started = None;
     }
 
@@ -1131,6 +1152,11 @@ impl Stats {
         self.live_prompt = 0;
         self.live_prompt_read = 0;
         self.live_prefill_tok_s = 0.0;
+        self.live_chunk = 0;
+        self.live_chunk_index = 0;
+        self.live_chunks_total = 0;
+        self.live_elapsed_s = 0.0;
+        self.live_eta_s = None;
         self.prefill_started = None;
     }
 
@@ -1144,6 +1170,16 @@ impl Stats {
         let secs = started.elapsed().as_secs_f64();
         self.live_prompt_read = read;
         self.live_prefill_tok_s = if secs > 0.0 { read as f64 / secs } else { 0.0 };
+        self.live_elapsed_s = secs;
+        self.live_chunk_index = if self.live_chunk > 0 && self.live_prompt > 0 {
+            if read >= self.live_prompt { self.live_chunks_total }
+            else { (read / self.live_chunk) + 1 }
+        } else { 0 };
+        self.live_eta_s = if self.live_prefill_tok_s > 0.0 && self.live_prompt > read {
+            Some((self.live_prompt - read) as f64 / self.live_prefill_tok_s)
+        } else if read >= self.live_prompt && self.live_prompt > 0 {
+            Some(0.0)
+        } else { None };
     }
 
     pub fn record(&mut self, l: Last) {
@@ -1659,6 +1695,16 @@ mod stats_tests {
         s.live_tokens = 120;
         s.finish_request();
         assert_eq!((s.state, s.live_tokens, s.live_prompt, s.live_prompt_read, s.live_prefill_tok_s), ("idle", 0, 0, 0, 0.0));
+    }
+
+    #[test]
+    fn live_chunk_estimation_tracks_prefill_chunks() {
+        let mut s = Stats::default();
+        s.start_prefill_chunk(1000, 256);
+        assert_eq!((s.live_chunk, s.live_chunk_index, s.live_chunks_total), (256, 1, 4));
+        s.finish_prefill(1000, 2.0);
+        assert_eq!(s.live_chunk_index, 4);
+        assert_eq!(s.live_eta_s, Some(0.0));
     }
 
     /// Finishing one request under `--parallel` leaves the newest in-flight request's live fields alone.
