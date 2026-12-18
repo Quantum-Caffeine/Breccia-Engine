@@ -16,6 +16,9 @@ const QWEN35_RE: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[d
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_QWEN2` pre-tokenizer regex (qwen3, qwen3moe, qwen3next).
 const QWEN2_RE: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// llama.cpp `LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3` (`tekken-num3`): case-aware words and right-aligned digit groups of 3.
+const TEKKEN_NUM3_RE: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
 /// llama.cpp `LLAMA_VOCAB_PRE_TYPE_CHATGLM4` (GLM-4/5): digits in groups of up to 3.
 const GLM4_RE: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
@@ -55,9 +58,13 @@ pub struct Tokenizer {
     gbytes: std::sync::OnceLock<std::sync::Arc<Vec<Vec<u8>>>>,
 }
 
-/// The BOS id when the GGUF asks for one at the start of a prompt.
-fn add_bos(g: &Gguf) -> Option<u32> {
-    let on = g.meta.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_u64()) == Some(1);
+/// The BOS id when the GGUF asks for one at the start of a prompt. `default_on` is llama.cpp's default before
+/// `tokenizer.ggml.add_bos_token` overrides it (true for `tekken-num3`, false otherwise).
+fn add_bos(g: &Gguf, default_on: bool) -> Option<u32> {
+    let on = match g.meta.get("tokenizer.ggml.add_bos_token").and_then(|v| v.as_u64()) {
+        Some(v) => v == 1,
+        None => default_on,
+    };
     on.then(|| g.meta.get("tokenizer.ggml.bos_token_id").and_then(|v| v.as_u64()).map(|v| v as u32)).flatten()
 }
 
@@ -78,6 +85,7 @@ impl Tokenizer {
         let pre = g.get("tokenizer.ggml.pre")?.as_str().unwrap_or("");
         let res: &[&str] = match pre {
             "qwen35" | "qwen4" => &[QWEN35_RE], "qwen2" => &[QWEN2_RE], "joyai-llm" | "hy_v4" => &JOYAI_RE,
+            "tekken-num3" => &[TEKKEN_NUM3_RE],
             "flint" => &FLINT_RE,
             "minicpm5" => &MINICPM5_RE, // tokenizer.ggml.pre, independent of general.architecture = minicpm5_moe
             "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
@@ -96,7 +104,9 @@ impl Tokenizer {
             .collect::<anyhow::Result<Vec<_>>>()?;
         let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
         // llama.cpp `qwen4`: the QWEN35 split, and a piece already in the vocabulary is one token (`ignore_merges`).
-        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(pre == "qwen4").build().map_err(|e| anyhow!("{e}"))?;
+        // `tekken-num3` also sets `ignore_merges` (and `clean_spaces=false`, already the ByteLevel default here).
+        let ignore_merges = matches!(pre, "qwen4" | "tekken-num3");
+        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(ignore_merges).build().map_err(|e| anyhow!("{e}"))?;
 
         let mut inner = tokenizers::Tokenizer::new(bpe);
         if pre == "raon" {
@@ -136,7 +146,7 @@ impl Tokenizer {
                 if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
             }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: false, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { inner, eos, bos: add_bos(g, pre == "tekken-num3"), special, spm: false, bytes: Default::default(), gbytes: Default::default() })
     }
 
     /// Gemma 4: SPM-style BPE. Spaces become U+2581, merges run over each newline-free run of raw UTF-8, unknown bytes fall back to <0xXX>.
@@ -170,7 +180,7 @@ impl Tokenizer {
         for t in ["<turn|>", "<eos>"] {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: true, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { inner, eos, bos: add_bos(g, false), special, spm: true, bytes: Default::default(), gbytes: Default::default() })
     }
 
     pub fn token_id(&self, t: &str) -> Option<u32> { self.inner.token_to_id(t) }
@@ -228,6 +238,8 @@ impl Tokenizer {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn gpt2_byte_map_is_the_inverse() {
         assert_eq!(super::gpt2_byte('a'), Some(b'a'));
@@ -236,5 +248,115 @@ mod tests {
         assert_eq!(super::gpt2_byte('\u{100}'), Some(0));
         assert_eq!(super::gpt2_byte('\u{143}'), Some(173));  // the last of the 68 remapped bytes
         assert_eq!(super::gpt2_byte('\u{144}'), None);
+    }
+
+    fn push_str(b: &mut Vec<u8>, s: &str) {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    }
+    fn kv_key(b: &mut Vec<u8>, k: &str, ty: u32) {
+        push_str(b, k);
+        b.extend(ty.to_le_bytes());
+    }
+    fn kv_str(b: &mut Vec<u8>, k: &str, v: &str) {
+        kv_key(b, k, 8);
+        push_str(b, v);
+    }
+    fn kv_u32(b: &mut Vec<u8>, k: &str, v: u32) {
+        kv_key(b, k, 4);
+        b.extend(v.to_le_bytes());
+    }
+    fn kv_bool(b: &mut Vec<u8>, k: &str, v: bool) {
+        kv_key(b, k, 7);
+        b.push(u8::from(v));
+    }
+    fn kv_str_arr(b: &mut Vec<u8>, k: &str, vals: &[String]) {
+        kv_key(b, k, 9);
+        b.extend(8u32.to_le_bytes());
+        b.extend((vals.len() as u64).to_le_bytes());
+        for v in vals { push_str(b, v); }
+    }
+    fn kv_i32_arr(b: &mut Vec<u8>, k: &str, vals: &[i32]) {
+        kv_key(b, k, 9);
+        b.extend(5u32.to_le_bytes());
+        b.extend((vals.len() as u64).to_le_bytes());
+        for v in vals { b.extend(v.to_le_bytes()); }
+    }
+
+    /// Build a synthetic `tekken-num3` GGUF (no tensors) with every expected piece in the vocabulary, so
+    /// `ignore_merges` maps each pre-tokenized piece to one token and the test observes the regex split directly.
+    fn tekken_tokenizer(add_bos_meta: Option<bool>) -> Tokenizer {
+        let mut tokens: Vec<String> = vec!["<unk>".into(), "<s>".into(), "</s>".into()];
+        let mut seen: std::collections::HashSet<String> = tokens.iter().cloned().collect();
+        let mut add = |t: &str| {
+            if seen.insert(t.to_string()) { tokens.push(t.to_string()); }
+        };
+        for c in 33u8..=126 { add(&(c as char).to_string()); }
+        add("Ġ");
+        for p in ["Hello", "Ġworld", "camel", "Case", "HELLO", "123", "234", "567", "12", "345", "456", "1", "23", "45", "789", "ĠHello", "HelloWorld", "1234", "12345"] {
+            add(p);
+        }
+        let mut types = vec![2i32, 3, 3];
+        types.resize(tokens.len(), 1);
+        let mut kvs = Vec::new();
+        kv_str(&mut kvs, "general.architecture", "nemochonk");
+        kv_str(&mut kvs, "tokenizer.ggml.model", "gpt2");
+        kv_str(&mut kvs, "tokenizer.ggml.pre", "tekken-num3");
+        kv_str_arr(&mut kvs, "tokenizer.ggml.tokens", &tokens);
+        kv_str_arr(&mut kvs, "tokenizer.ggml.merges", &[]);
+        kv_i32_arr(&mut kvs, "tokenizer.ggml.token_type", &types);
+        kv_u32(&mut kvs, "tokenizer.ggml.bos_token_id", 1);
+        kv_u32(&mut kvs, "tokenizer.ggml.eos_token_id", 2);
+        if let Some(b) = add_bos_meta { kv_bool(&mut kvs, "tokenizer.ggml.add_bos_token", b); }
+        let n_kv = if add_bos_meta.is_some() { 9u64 } else { 8u64 };
+        let mut gg = Vec::new();
+        gg.extend(b"GGUF");
+        gg.extend(3u32.to_le_bytes());
+        gg.extend(0u64.to_le_bytes()); // tensors
+        gg.extend(n_kv.to_le_bytes());
+        gg.extend(&kvs);
+        while gg.len() % 32 != 0 { gg.push(0); }
+        let path = std::env::temp_dir().join(format!("strata-tekken-num3-{}-{}.gguf", std::process::id(), n_kv));
+        std::fs::write(&path, &gg).unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let tok = Tokenizer::from_gguf(&g).unwrap();
+        let _ = std::fs::remove_file(&path);
+        tok
+    }
+
+    #[test]
+    fn tekken_num3_splits_numbers_right_aligned_in_groups_of_three() {
+        let tok = tekken_tokenizer(None);
+        let p = |s: &str| tok.token_id(s).unwrap();
+        assert_eq!(tok.encode("1234567").unwrap(), vec![p("1"), p("234"), p("567")]);
+        assert_eq!(tok.encode("12345").unwrap(), vec![p("12"), p("345")]);
+        assert_eq!(tok.encode("1234").unwrap(), vec![p("1"), p("234")]);
+        assert_eq!(tok.encode("123456").unwrap(), vec![p("123"), p("456")]);
+    }
+
+    #[test]
+    fn tekken_num3_splits_words_and_punctuation() {
+        let tok = tekken_tokenizer(None);
+        let p = |s: &str| tok.token_id(s).unwrap();
+        assert_eq!(tok.encode("Hello, world!").unwrap(), vec![p("Hello"), p(","), p("Ġworld"), p("!")]);
+        assert_eq!(tok.encode("camelCase").unwrap(), vec![p("camel"), p("Case")]);
+        assert_eq!(tok.encode("HELLO").unwrap(), vec![p("HELLO")]);
+    }
+
+    #[test]
+    fn tekken_num3_mixed_text_splits_digits_and_case() {
+        let tok = tekken_tokenizer(None);
+        let p = |s: &str| tok.token_id(s).unwrap();
+        assert_eq!(tok.encode("camelCase1234567!").unwrap(), vec![p("camel"), p("Case"), p("1"), p("234"), p("567"), p("!")]);
+    }
+
+    #[test]
+    fn tekken_num3_defaults_to_bos_unless_metadata_disables_it() {
+        let tok = tekken_tokenizer(None);
+        let bos = tok.token_id("<s>").unwrap();
+        assert_eq!(tok.encode_special("123", true).unwrap().first(), Some(&bos));
+        let tok = tekken_tokenizer(Some(false));
+        let bos = tok.token_id("<s>").unwrap();
+        assert_ne!(tok.encode_special("123", true).unwrap().first(), Some(&bos));
     }
 }
