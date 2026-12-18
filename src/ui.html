@@ -81,6 +81,7 @@
     </div>
     <div class="row" style="margin-top:8px">
       <div class="field"><label for="ctx">ctx</label><input id="ctx" type="number" min="1" value="4096"></div>
+      <div class="field"><label for="kv">Format KV (--kv)</label><input id="kv" value="f16" placeholder="f16 / q8 / q4 / q2"></div>
       <div class="field"><label for="vramMargin">Marge VRAM MB (--vram-margin)</label><input id="vramMargin" value="512"></div>
       <div class="field"><label for="pp">pp (longueurs prefill)</label><input id="pp" value="512,4096"></div>
       <div class="field"><label for="tg">tg (tokens decode)</label><input id="tg" type="number" min="1" value="128"></div>
@@ -99,20 +100,35 @@
     <div id="errorBox"></div>
   </section>
 
+  <section class="full">
+    <h2>4. Configuration et optimisation</h2>
+    <div class="row">
+      <button id="refreshProfile">Rafraîchir le profil et les décisions</button>
+      <span id="profileNote" class="muted small"></span>
+    </div>
+    <div id="profileBox" class="small muted">Sélectionnez un modèle puis « Inspecter » ou « Rafraîchir le profil » pour voir le profil utilisé, les décisions et leur provenance.</div>
+    <h2 style="margin-top:16px">Progression des requêtes serveur (OpenAI)</h2>
+    <div class="row">
+      <button id="refreshServe">Rafraîchir l'état serveur</button>
+      <span id="serveNote" class="muted small"></span>
+    </div>
+    <div id="serveBox" class="small muted">Aucune donnée serveur pour l'instant (endpoint local /api/stats).</div>
+  </section>
+
   <section>
-    <h2>4. Progression et logs en direct</h2>
+    <h2>5. Progression et logs en direct</h2>
     <div id="progress" class="small"></div>
     <pre id="logs">Aucun run lancé.</pre>
   </section>
 
   <section>
-    <h2>5. Traces par couche/device</h2>
+    <h2>6. Traces par couche/device</h2>
     <div id="traceSummary" class="muted small">Aucune trace (activez l'option traces pour un run instrumenté).</div>
     <div class="scroll"><table id="traceTable"><thead><tr><th>#</th><th>kind</th><th>phase</th><th>backend</th><th>device</th><th>layer</th><th>pp/rep</th><th>wall ms</th><th>gpu ms</th><th>sync ms</th><th>copy ms</th></tr></thead><tbody></tbody></table></div>
   </section>
 
   <section class="full">
-    <h2>6. Résultats et exports</h2>
+    <h2>7. Résultats et exports</h2>
     <div id="exports" class="small muted"></div>
     <div id="resultBox"></div>
   </section>
@@ -132,6 +148,7 @@ function collect() {
     split: $('split').value,
     chunk: $('chunk').value,
     ctx: Number($('ctx').value),
+    kv: $('kv').value,
     vram_margin: $('vramMargin').value,
     pp: $('pp').value,
     tg: Number($('tg').value),
@@ -143,7 +160,7 @@ function collect() {
 
 function fill(cfg) {
   if (!cfg) return;
-  for (const [id, key] of [['model','model'],['ple','ple'],['device','device'],['backend','backend'],['split','split'],['chunk','chunk'],['vramMargin','vram_margin'],['pp','pp'],['label','label']]) {
+  for (const [id, key] of [['model','model'],['ple','ple'],['device','device'],['backend','backend'],['split','split'],['chunk','chunk'],['kv','kv'],['vramMargin','vram_margin'],['pp','pp'],['label','label']]) {
     if (cfg[key] !== undefined && $(id).value === '') $(id).value = cfg[key];
   }
   if (cfg.ctx) $('ctx').value = cfg.ctx;
@@ -167,7 +184,8 @@ function esc(s) {
 }
 
 function fmtBytes(n) {
-  if (!n) return '0';
+  if (n === null || n === undefined) return 'inconnu';
+  if (n === 0) return '0';
   const gib = n / (1024 ** 3);
   return gib >= 1 ? gib.toFixed(2) + ' GiB' : (n / (1024 ** 2)).toFixed(0) + ' MiB';
 }
@@ -202,11 +220,102 @@ async function refreshModels() {
   } catch (_) {}
 }
 
+function fmtVal(v) {
+  if (v === null || v === undefined) return '<span class="muted">inconnu</span>';
+  if (typeof v === 'object') return `<code>${esc(JSON.stringify(v))}</code>`;
+  return esc(v);
+}
+
+function fmtTime(secs) {
+  return secs ? new Date(secs * 1000).toLocaleString() : 'date inconnue';
+}
+
+function provBadge(p) {
+  const cls = p === 'measured' || p === 'calibrated' ? 'finished' : (p === 'unknown' ? 'failed' : '');
+  return `<span class="badge ${cls}">${esc(p || 'unknown')}</span>`;
+}
+
+function renderProfile(data) {
+  const p = data && data.profile;
+  if (!p) { $('profileBox').innerHTML = '<div class="error">Profil indisponible.</div>'; return; }
+  const cal = p.profile || {};
+  const m = p.model || {};
+  const warnings = (p.warnings || []).map(w => `<li>${esc(w)}</li>`).join('');
+  const profileLine = cal.status === 'loaded'
+    ? `<b>${esc(cal.name || cal.path)}</b> — source <b>${esc(cal.source)}</b> / ${esc(cal.origin)} — modifié ${esc(fmtTime(cal.modified_unix))}`
+    : `<b>${esc(cal.status)}</b> — ${esc(cal.source)} (${esc(cal.origin)}) — ${esc(cal.path)}`;
+  const decisions = (p.decisions || []).map(d => `<tr><td>${esc(d.label || d.key)}</td><td>${fmtVal(d.value)}</td><td>${provBadge(d.provenance)}</td><td>${esc(d.reason)}${d.warning ? `<div class="muted">⚠ ${esc(d.warning)}</div>` : ''}</td></tr>`).join('');
+  const budgets = (p.vram_budget || []).map(b => `<tr><td>${esc(b.device)}</td><td>${esc(b.backend || '?')}</td><td>${esc(b.name || '?')}</td><td>${esc(b.arch || '?')}</td><td>${fmtBytes(b.vram_free_bytes)} / ${fmtBytes(b.vram_total_bytes)}</td><td>${b.margin_bytes !== null && b.margin_bytes !== undefined ? fmtBytes(b.margin_bytes) : 'inconnu'}</td><td>${fmtBytes(b.estimated_available_for_experts_bytes)}</td><td>${provBadge(b.provenance)}</td><td>${esc(b.note)}</td></tr>`).join('');
+  const eo = p.expert_offload || {};
+  const measured = cal.measured && Object.keys(cal.measured).length
+    ? `<p class="small">Mesures du profil : prefill ${esc(cal.measured.prefill_tok_s)} tok/s, decode ${esc(cal.measured.decode_tok_s)} tok/s — provenance <b>mesurée</b>.</p>` : '';
+  const splitInfo = cal.split && Object.keys(cal.split).length ? `<p class="small">Split calibré : <code>${esc(JSON.stringify(cal.split))}</code></p>` : '';
+  $('profileBox').innerHTML = `
+    <p class="small"><b>Modèle :</b> ${esc(m.name || m.path)} — architecture <b>${esc(m.architecture || '?')}</b> (${m.supported ? 'supportée' : 'non supportée'}), ${esc(m.block_count ?? '?')} blocs, ${esc(m.expert_count ?? '0')} experts, ${esc(m.size_bytes ? fmtBytes(m.size_bytes) : 'taille inconnue')}</p>
+    <p class="small"><b>Profil de calibration :</b> ${profileLine}</p>
+    <p class="small muted">Origine : ${cal.origin === 'automatic_calibration' ? 'calibration automatique (search/measured présents)' : (cal.origin === 'existing_profile' ? 'profil existant sans trace de recherche automatique' : 'aucun profil — défauts utilisés')}.</p>
+    ${measured}${splitInfo}
+    ${warnings ? `<div class="error"><b>Avertissements</b><ul>${warnings}</ul></div>` : ''}
+    <p class="small"><b>Résidence des experts :</b> ${fmtVal(eo)}</p>
+    <table><thead><tr><th>Décision</th><th>Valeur</th><th>Provenance</th><th>Raison</th></tr></thead><tbody>${decisions}</tbody></table>
+    <h2 style="margin-top:14px">Budget VRAM par GPU</h2>
+    <table><thead><tr><th>device</th><th>backend</th><th>nom</th><th>architecture</th><th>VRAM libre / totale</th><th>marge</th><th>estimé experts</th><th>provenance</th><th>note</th></tr></thead><tbody>${budgets || '<tr><td colspan="9" class="muted">Aucun budget disponible (inventaire devices absent).</td></tr>'}</tbody></table>
+  `;
+  $('profileNote').textContent = `profil ${cal.status} — ${cal.path}`;
+}
+
+async function refreshProfile() {
+  if (!$('model').value.trim()) { $('profileBox').innerHTML = '<p class="muted">Sélectionnez un modèle.</p>'; return; }
+  $('profileNote').textContent = 'lecture du profil…';
+  try {
+    const data = await api('/api/profile', 'POST', collect());
+    renderProfile(data);
+  } catch (e) {
+    $('profileNote').textContent = '';
+    $('profileBox').innerHTML = `<div class="error">${esc(e.message)}</div>`;
+  }
+}
+
+function renderServe(data) {
+  if (!data || !data.ok) {
+    $('serveBox').innerHTML = `<p class="muted">${esc(data && data.url ? data.url : '/api/stats')} : ${esc(data && data.error ? data.error : 'serveur non joignable')}</p>`;
+    $('serveNote').textContent = '';
+    return;
+  }
+  const pr = data.progress || {};
+  const st = data.stats || {};
+  const hintLabels = {
+    prompt_long_decoupe_en_chunks: 'prompt long découpé en plusieurs chunks de prefill',
+    taille_chunk_inconnue: 'taille de chunk inconnue',
+    experts_offloades_ou_manquants: 'experts hors VRAM / offloadés ou manquants',
+    debit_prefill_faible: 'débit de prefill faible',
+    prefill_demarre_aucun_chunk_termine: 'prefill démarré, aucun chunk terminé pour l’instant',
+  };
+  const hints = (pr.hints || []).map(h => `<li>${esc(hintLabels[h] || h)}</li>`).join('');
+  const pct = pr.percent !== null && pr.percent !== undefined ? `${pr.percent.toFixed(1)} %` : 'inconnu';
+  const rate = Number(pr.rate_tok_s || 0);
+  $('serveBox').innerHTML = `
+    <p class="small"><b>État :</b> ${esc(pr.state)} — modèle ${esc(st.model || '?')} — ctx ${esc(st.ctx ?? '?')} — chunk ${esc(pr.chunk || 'inconnu')} (${esc(pr.chunk_index ?? '?')}/${esc(pr.chunks_total ?? '?')})</p>
+    <p class="small"><b>Prefill :</b> ${esc(pr.read ?? 0)}/${esc(pr.prompt ?? 0)} tokens (${pct}) — ${rate.toFixed(1)} tok/s — écoulé ${esc(pr.elapsed_s ?? '?')} s — ETA ${esc(pr.eta_s ?? 'inconnue')} s</p>
+    <p class="small"><b>Decode :</b> ${esc(pr.decode_tokens ?? 0)} tokens émis</p>
+    <p class="small"><b>Experts :</b> ${fmtVal(st.experts)} (hits, misses cumulés) — VRAM : ${fmtVal(st.vram)}</p>
+    <p class="small muted">Serveur : ${esc(data.url)} (endpoint public /api/stats, sans lancement de calcul).</p>
+    ${hints ? `<div class="small"><b>Indices de ralentissement :</b><ul>${hints}</ul></div>` : ''}
+  `;
+  $('serveNote').textContent = `mis à jour ${new Date().toLocaleTimeString()}`;
+}
+
+async function refreshServe() {
+  try { renderServe(await api('/api/serve')); }
+  catch (e) { $('serveBox').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
+}
+
 async function inspect() {
   $('inspectResult').innerHTML = '<p class="muted">Lecture des en-têtes GGUF…</p>';
   try {
     const data = await api('/api/inspect', 'POST', { model: $('model').value, ple: $('ple').value });
     $('inspectResult').innerHTML = `<pre>${esc(JSON.stringify(data, null, 2))}</pre>`;
+    refreshProfile();
   } catch (e) { $('inspectResult').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
 }
 
@@ -216,6 +325,7 @@ async function previewPlan() {
     const data = await api('/api/plan', 'POST', collect());
     const p = data.plan;
     $('planBox').innerHTML = `<pre>${esc(JSON.stringify(p, null, 2))}</pre>`;
+    if (data.profile) renderProfile(data);
     $('errorBox').innerHTML = '';
   } catch (e) { $('errorBox').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
 }
@@ -225,6 +335,7 @@ async function launch() {
   try {
     const data = await api('/api/launch', 'POST', collect());
     $('planBox').innerHTML = `<pre>${esc(JSON.stringify(data.plan, null, 2))}</pre>`;
+    refreshProfile();
     $('errorBox').innerHTML = '';
   } catch (e) { $('errorBox').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
 }
@@ -281,12 +392,20 @@ function connectEvents() {
 }
 
 $('refreshDevices').onclick = () => refreshDevices(true);
+$('refreshProfile').onclick = refreshProfile;
+$('refreshServe').onclick = refreshServe;
 $('inspect').onclick = inspect;
 $('planBtn').onclick = previewPlan;
 $('launchBtn').onclick = launch;
 $('stopBtn').onclick = stop;
+for (const id of ['model','ple','device','backend','split','chunk','ctx','kv','vramMargin']) {
+  $(id).addEventListener('change', () => { if ($('model').value.trim()) refreshProfile(); });
+}
 refreshDevices(false);
 refreshModels();
+refreshProfile();
+refreshServe();
+setInterval(refreshServe, 2000);
 pollState();
 connectEvents();
 </script>

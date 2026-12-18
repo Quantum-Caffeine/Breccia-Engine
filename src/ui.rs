@@ -36,6 +36,7 @@ pub struct UiConfig {
     pub split: String,
     pub chunk: String,
     pub ctx: usize,
+    pub kv: String,
     pub vram_margin: String,
     pub pp: String,
     pub tg: usize,
@@ -54,6 +55,7 @@ impl Default for UiConfig {
             split: String::new(),
             chunk: String::new(),
             ctx: 4096,
+            kv: "f16".into(),
             vram_margin: "512".into(),
             pp: "512,4096".into(),
             tg: 128,
@@ -189,6 +191,8 @@ pub fn validate_config(cfg: &UiConfig) -> anyhow::Result<Plan> {
 
     let chunk = validate_chunk(&cfg.chunk)?;
     if cfg.ctx == 0 { bail!("ctx must be positive"); }
+    let kv = cfg.kv.trim();
+    if !kv.is_empty() && !valid_kv(kv) { bail!("invalid kv `{kv}` (f16, q8, q4, q2, turbo4/3/2 or a pair like f16-q8)"); }
     let vram_margin = validate_margin(&cfg.vram_margin)?;
     let pp = validate_pp(&cfg.pp)?;
     if cfg.tg == 0 { bail!("tg must be positive"); }
@@ -212,6 +216,7 @@ pub fn validate_config(cfg: &UiConfig) -> anyhow::Result<Plan> {
     if let Some(b) = &backend { args.push("--backend".into()); args.push(b.clone()); }
     if !split_raw.is_empty() { args.push("--split".into()); args.push(split_raw.to_string()); }
     if let Some(c) = &chunk { args.push("--chunk".into()); args.push(c.clone()); }
+    if !kv.is_empty() && kv != "f16" { args.push("--kv".into()); args.push(kv.to_string()); }
     if !vram_margin.is_empty() { args.push("--vram-margin".into()); args.push(vram_margin.clone()); }
     if let Some(p) = &trace_json { args.push("--trace-json".into()); args.push(p.display().to_string()); }
 
@@ -235,6 +240,467 @@ pub fn validate_config(cfg: &UiConfig) -> anyhow::Result<Plan> {
         json_out: json_out.display().to_string(), trace_json: trace_json.map(|p| p.display().to_string()),
         trace_stream: trace_stream.map(|p| p.display().to_string()), args, command, warnings,
     })
+}
+
+fn valid_kv(s: &str) -> bool {
+    let ok = |v: &str| matches!(v, "f16" | "q8" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
+    s.split('-').all(|p| ok(p.trim()))
+}
+
+fn calibration_path_for(model: &Path, backend: &str, specs: &[DeviceSpec], cache: &Path) -> PathBuf {
+    let stem = model.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+    let mut sfx = if backend == "cuda" { String::new() } else { format!("-{backend}") };
+    if specs.iter().any(|d| d.backend.is_some()) {
+        sfx += &format!("-spec{}", specs.iter().map(|d| format!("-{}-{}", d.index, d.backend.map_or("default", |k| k.as_str()))).collect::<Vec<_>>().join(""));
+    } else if specs.len() > 1 {
+        sfx += &format!("-dev{}", specs.iter().map(|d| d.index.to_string()).collect::<Vec<_>>().join("-"));
+    }
+    cache.join(format!("strata-{stem}{sfx}.json"))
+}
+
+fn meta_str(meta: &std::collections::BTreeMap<String, crate::gguf::Value>, key: &str) -> Option<String> {
+    meta.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+fn meta_u64(meta: &std::collections::BTreeMap<String, crate::gguf::Value>, key: &str) -> Option<u64> {
+    meta.get(key).and_then(|v| v.as_u64())
+}
+
+fn meta_f32(meta: &std::collections::BTreeMap<String, crate::gguf::Value>, key: &str) -> Option<f32> {
+    meta.get(key).and_then(|v| v.as_f32())
+}
+
+fn file_mtime_secs(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+fn parse_margin_values(raw: &str, specs: &[DeviceSpec]) -> Vec<Option<u64>> {
+    let raw = raw.trim();
+    if raw.is_empty() { return vec![None; specs.len()]; }
+    let parts: Vec<&str> = raw.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.len() == 1 && !parts[0].contains(':') {
+        let mb = parts[0].parse::<u64>().ok();
+        return vec![mb; specs.len()];
+    }
+    if parts.iter().all(|p| !p.contains(':')) && parts.len() == specs.len() {
+        return parts.iter().map(|p| p.parse::<u64>().ok()).collect();
+    }
+    let mut out = vec![None; specs.len()];
+    for p in parts {
+        if let Some((idx, mb)) = p.split_once(':') {
+            if let (Ok(i), Ok(mb)) = (idx.trim().parse::<usize>(), mb.trim().parse::<u64>()) {
+                if let Some(pos) = specs.iter().position(|d| d.index == i) { out[pos] = Some(mb); }
+            }
+        }
+    }
+    out
+}
+
+fn device_entry<'a>(devices: &'a Json, backend: &str, index: usize) -> Option<&'a Json> {
+    let list = devices.get(backend)?.as_array()?;
+    list.iter().find(|d| d.get("index").and_then(|v| v.as_u64()) == Some(index as u64))
+}
+
+fn tensor_bytes(t: &crate::gguf::TensorInfo) -> Option<u64> {
+    let ty = crate::quant::GgmlType::from_u32(t.ty).ok()?;
+    let cols = *t.dims.first()?;
+    let rows = t.dims.iter().skip(1).product::<u64>();
+    let row_bytes = (cols as usize / ty.block_elems()) * ty.block_bytes();
+    Some(row_bytes as u64 * rows)
+}
+
+/// Build the structured "Configuration et optimisation" report for the selected model. This reads GGUF headers,
+/// the calibration file and the cached device inventory only; it never loads weights or opens a GPU runtime.
+pub fn profile_for_config(cfg: &UiConfig, devices: Option<&Json>) -> anyhow::Result<Json> {
+    let model_path = Path::new(cfg.model.trim());
+    if !model_path.is_file() { bail!("model file not found: {}", model_path.display()); }
+    let g = Gguf::head(model_path).with_context(|| format!("reading GGUF header {}", model_path.display()))?;
+    let meta = &g.meta;
+    let arch = meta_str(meta, "general.architecture").unwrap_or_default();
+    let name = meta_str(meta, "general.name");
+    let key = |suffix: &str| if arch.is_empty() { suffix.to_string() } else { format!("{arch}.{suffix}") };
+    let block_count = meta_u64(meta, &key("block_count"));
+    let ctx_len = meta_u64(meta, &key("context_length"));
+    let expert_count = meta_u64(meta, &key("expert_count"));
+    let split_count = meta_u64(meta, "split.count");
+    let file_size = std::fs::metadata(model_path).ok().map(|m| m.len());
+
+    let expert_bytes: u64 = g.tensors.values()
+        .filter(|t| t.name.ends_with("_exps.weight"))
+        .filter_map(tensor_bytes)
+        .sum();
+    let expert_tensors = g.tensors.values().filter(|t| t.name.ends_with("_exps.weight")).count();
+    let expert_partial = split_count.is_some_and(|n| n > 1);
+    let support = crate::config::ModelConfig::from_gguf(&g).map(|_| ());
+
+    let specs = DeviceSpec::parse_list(cfg.device.trim())?;
+    let explicit_backend = specs.first().and_then(|d| d.backend).map(|b| b.as_str().to_string())
+        .or_else(|| (!cfg.backend.trim().is_empty()).then(|| cfg.backend.trim().to_string()));
+    let candidates: Vec<String> = match &explicit_backend {
+        Some(b) => vec![b.clone()],
+        None => vec!["cuda".into(), "vulkan".into(), "hip".into()],
+    };
+    let cache = crate::expert_cache::cache_dir();
+    let mut candidate_info = Vec::new();
+    let mut chosen: Option<(String, PathBuf, bool)> = None;
+    for b in &candidates {
+        let p = calibration_path_for(model_path, b, &specs, &cache);
+        let exists = p.is_file();
+        candidate_info.push(json!({"backend": b, "path": p.display().to_string(), "exists": exists}));
+        if exists && chosen.is_none() { chosen = Some((b.clone(), p, true)); }
+    }
+    let (profile_backend, profile_path, profile_exists) = chosen.unwrap_or_else(|| {
+        let b = candidates.first().cloned().unwrap_or_else(|| "cuda".into());
+        let p = calibration_path_for(model_path, &b, &specs, &cache);
+        (b, p, false)
+    });
+    let mut profile_status = "not_found";
+    let mut profile_source = "defaults";
+    let mut profile_origin = "none";
+    let mut profile_warnings: Vec<String> = Vec::new();
+    let mut cal: Json = Json::Null;
+    if profile_exists {
+        match std::fs::read(&profile_path).ok().and_then(|b| serde_json::from_slice::<Json>(&b).ok()) {
+            Some(v) => {
+                let bytes_ok = v.get("bytes").and_then(|x| x.as_u64()).is_none_or(|n| file_size == Some(n));
+                if !bytes_ok {
+                    profile_status = "mismatch_bytes";
+                    profile_warnings.push(format!("Le profil {} a été mesuré sur un autre fichier (taille différente) : ignoré.", profile_path.display()));
+                } else {
+                    profile_status = "loaded";
+                    profile_source = "calibration_file";
+                    profile_origin = if v.get("search").is_some() || v.get("measured").is_some() { "automatic_calibration" } else { "existing_profile" };
+                    let gpu = v.get("gpu").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(dev) = devices.and_then(|d| device_entry(d, &profile_backend, specs[0].index)) {
+                        let dev_name = dev.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        if !gpu.is_empty() && !dev_name.is_empty() && gpu != dev_name {
+                            profile_status = "mismatch_gpu";
+                            profile_warnings.push(format!("Le profil a été mesuré sur « {gpu} », pas sur « {dev_name} » : ignoré par le binaire."));
+                        }
+                    }
+                }
+                cal = v;
+            }
+            None => {
+                profile_status = "invalid";
+                profile_warnings.push(format!("Impossible de lire le profil {} : JSON invalide.", profile_path.display()));
+            }
+        }
+    }
+    let profile_loaded = profile_status == "loaded";
+
+    let expert_profile_path = if !arch.is_empty() {
+        let n_layer = block_count.unwrap_or(0);
+        let n_expert = expert_count.unwrap_or(0);
+        Some(cache.join(format!("profile-{arch}-{n_layer}x{n_expert}-{}.f32", g.tensors.len())))
+    } else { None };
+    let expert_profile = expert_profile_path.as_ref().map(|p| {
+        let exists = p.is_file();
+        json!({
+            "kind": "routing_profile",
+            "status": if exists { "found" } else { "not_found" },
+            "source": if exists { "existing_routing_profile" } else { "none" },
+            "path": p.display().to_string(),
+            "modified_unix": file_mtime_secs(p),
+            "size_bytes": std::fs::metadata(p).ok().map(|m| m.len()),
+            "path_estimated": expert_partial,
+            "note": if expert_partial { "Modèle multi-shard : le nom du profil est calculé depuis le premier shard seulement." } else { "Profil de routage des experts (compteurs f32) ; son contenu n'est pas relu par l'UI." },
+        })
+    }).unwrap_or(Json::Null);
+
+    let margins = parse_margin_values(&cfg.vram_margin, &specs);
+    let mut vram_budget = Vec::new();
+    let mut total_resident_estimate: u64 = 0;
+    let mut known_budget = false;
+    for (i, spec) in specs.iter().enumerate() {
+        let backend = spec.backend.map(|b| b.as_str().to_string())
+            .or_else(|| explicit_backend.clone())
+            .or_else(|| {
+                if devices.and_then(|d| device_entry(d, "cuda", spec.index)).is_some() { Some("cuda".into()) }
+                else if devices.and_then(|d| device_entry(d, "hip", spec.index)).is_some() { Some("hip".into()) }
+                else { None }
+            });
+        let entry = backend.as_deref().and_then(|b| devices.and_then(|d| device_entry(d, b, spec.index)));
+        let free = entry.and_then(|e| e.get("vram_free_bytes")).and_then(|v| v.as_u64());
+        let total = entry.and_then(|e| e.get("vram_total_bytes")).and_then(|v| v.as_u64());
+        let margin = margins.get(i).copied().flatten().map(|mb| mb * 1024 * 1024);
+        let single = specs.len() == 1;
+        let dense = if single { file_size.zip((!expert_partial).then_some(expert_bytes)).map(|(f, e)| f.saturating_sub(e)) } else { None };
+        let available = if single { free.zip(margin).zip(dense).map(|((f, m), d)| f.saturating_sub(m).saturating_sub(d)) } else { None };
+        if let Some(a) = available { total_resident_estimate = total_resident_estimate.saturating_add(a.min(if expert_partial { a } else { expert_bytes })); known_budget = true; }
+        vram_budget.push(json!({
+            "device": spec.to_string(),
+            "backend": backend,
+            "index": spec.index,
+            "name": entry.and_then(|e| e.get("name")).and_then(|v| v.as_str()),
+            "arch": entry.and_then(|e| e.get("arch")).and_then(|v| v.as_str()),
+            "vram_free_bytes": free,
+            "vram_total_bytes": total,
+            "margin_bytes": margin,
+            "estimated_dense_bytes": dense,
+            "estimated_available_for_experts_bytes": available,
+            "provenance": if free.is_some() && margin.is_some() && available.is_some() { "estimated" } else { "unknown" },
+            "note": if entry.is_none() { "Device absent de l'inventaire en cache : VRAM inconnue (rafraîchir l'inventaire)." }
+                else if !single { "Plusieurs devices : la part du trunk par device n'est pas connue sans chargement." }
+                else if expert_partial { "Modèle multi-shard : la taille des experts du premier shard est partielle." }
+                else { "Estimation = VRAM libre − marge − (taille du fichier − experts du premier shard)." },
+        }));
+    }
+    let expert_offload = json!({
+        "total_expert_bytes": if expert_partial { Json::Null } else { json!(expert_bytes) },
+        "first_shard_expert_bytes": expert_bytes,
+        "expert_tensor_count": expert_tensors,
+        "partial": expert_partial,
+        "estimated_resident_bytes": if known_budget && !expert_partial { Some(total_resident_estimate.min(expert_bytes)) } else { None },
+        "estimated_offloaded_bytes": if known_budget && !expert_partial { Some(expert_bytes.saturating_sub(total_resident_estimate.min(expert_bytes))) } else { None },
+        "actual_resident": Json::Null,
+        "provenance": if known_budget && !expert_partial { "estimated" } else { "unknown" },
+        "note": if expert_partial { "Modèle multi-shard : la résidence réelle des experts n'est pas déterminable sans chargement ; le premier shard ne donne qu'une borne partielle." }
+            else if known_budget { "Estimation avant chargement ; la résidence réelle (slots, offload, swaps) n'est connue qu'après chargement." }
+            else { "Résidence des experts inconnue : inventaire devices ou métadonnées insuffisants." },
+    });
+
+    let chunk_raw = cfg.chunk.trim();
+    let chunk_value = if chunk_raw.is_empty() {
+        if profile_loaded { cal.get("chunk").cloned().unwrap_or(json!(4096)) } else { json!(4096) }
+    } else if chunk_raw.eq_ignore_ascii_case("dynamic") { json!("dynamic") } else { json!(chunk_raw.parse::<u64>().unwrap_or(0)) };
+    let chunk_provenance = if !chunk_raw.is_empty() { "explicit" } else if profile_loaded && cal.get("chunk").is_some() { "calibrated" } else { "default" };
+    let chunk_reason = match chunk_provenance {
+        "explicit" => "Valeur saisie dans l'interface ou le flag --chunk.",
+        "calibrated" => "Valeur lue dans le profil de calibration (le flag --chunk ne la remplace pas).",
+        _ => "Aucun chunk explicite ni calibré : le binaire utilise 4096 par défaut.",
+    };
+    let margin_raw = cfg.vram_margin.trim();
+    let margin_provenance = if margin_raw.is_empty() || margin_raw == "512" { "default" } else { "explicit" };
+    let kv_raw = cfg.kv.trim();
+    let kv_provenance = if kv_raw.is_empty() || kv_raw == "f16" { "default" } else { "explicit" };
+    let ctx_provenance = if cfg.ctx == 4096 { "default" } else { "explicit" };
+    let split_raw = cfg.split.trim();
+    let split_value: Json = if !split_raw.is_empty() {
+        match crate::gpu_model::split_shares(split_raw, specs.len()) { Ok(v) => json!(v), Err(_) => json!(split_raw) }
+    } else if profile_loaded {
+        cal.get("split").cloned().unwrap_or(Json::Null)
+    } else { Json::Null };
+    let split_provenance = if !split_raw.is_empty() { "explicit" } else if split_value.is_null() { "default" } else { "calibrated" };
+    let split_reason = match split_provenance {
+        "explicit" => "Parts de couches saisies dans --split.",
+        "calibrated" => "Split de couches issu du profil de calibration (mêmes devices/GPU requis).",
+        _ => "Aucun split explicite : répartition automatique proportionnelle à la VRAM libre (ou un seul device).",
+    };
+    let backend_value: Vec<Json> = specs.iter().map(|s| json!({
+        "device": s.to_string(),
+        "backend": s.backend.map(|b| b.as_str()).or(explicit_backend.as_deref()),
+        "provenance": if s.backend.is_some() || explicit_backend.is_some() { "explicit" } else { "default" },
+    })).collect();
+    let backend_provenance = if specs.iter().any(|s| s.backend.is_some()) || explicit_backend.is_some() { "explicit" } else { "default" };
+    let mtp_value = if profile_loaded { cal.get("mtp").cloned().unwrap_or(json!(0)) } else { json!(0) };
+    let mtp_provenance = if profile_loaded && cal.get("mtp").is_some() { "calibrated" } else { "default" };
+    let short_value = if profile_loaded { cal.get("short").cloned().unwrap_or(json!(32)) } else { json!(32) };
+    let short_provenance = if profile_loaded && cal.get("short").is_some() { "calibrated" } else { "default" };
+    let threads_value = if profile_loaded { cal.get("threads").cloned().unwrap_or(Json::Null) } else { Json::Null };
+    let threads_provenance = if !threads_value.is_null() { "calibrated" } else { "default" };
+    let measured_value = cal.get("measured").cloned().unwrap_or(Json::Null);
+    let calibration_value = json!({
+        "status": profile_status,
+        "source": profile_source,
+        "origin": profile_origin,
+        "path": profile_path.display().to_string(),
+    });
+    let decisions = vec![
+        json!({"key": "backend", "label": "Backend par device", "value": backend_value, "provenance": backend_provenance,
+            "reason": if backend_provenance == "explicit" { "Backend fixé par --device INDEX:BACKEND ou --backend." } else { "Aucun backend explicite : le binaire choisit le backend disponible (cuda/vulkan/hip)." }}),
+        json!({"key": "split", "label": "Frontière / parts de couches", "value": split_value, "provenance": split_provenance, "reason": split_reason}),
+        json!({"key": "chunk", "label": "Chunk prefill", "value": chunk_value, "provenance": chunk_provenance, "reason": chunk_reason,
+            "warning": (chunk_provenance == "default").then_some("Chunk non fixé et aucun profil chargé : défaut 4096.")}),
+        json!({"key": "mtp", "label": "MTP / brouillons", "value": mtp_value, "provenance": mtp_provenance,
+            "reason": if mtp_provenance == "calibrated" { "Nombre de brouillons MTP lu dans le profil calibré." } else { "Valeur par défaut (0) : non calibrée ou absente du profil." }}),
+        json!({"key": "short", "label": "Seuil short-prompt", "value": short_value, "provenance": short_provenance,
+            "reason": if short_provenance == "calibrated" { "Seuil lu dans le profil calibré." } else { "Seuil par défaut 32 : prompts plus courts préfillés token par token." }}),
+        json!({"key": "threads", "label": "Threads CPU", "value": threads_value, "provenance": threads_provenance,
+            "reason": if threads_provenance == "calibrated" { "Nombre de threads retenu par la calibration." } else { "Non fixé par le profil : le binaire utilise les cœurs physiques (valeur non affichée avant chargement)." }}),
+        json!({"key": "ctx", "label": "Contexte (ctx)", "value": cfg.ctx, "provenance": ctx_provenance,
+            "reason": "Contexte alloué par l'interface ; non calibré. Un ctx élevé augmente le KV et peut déclencher plusieurs chunks de prefill."}),
+        json!({"key": "kv", "label": "Format KV", "value": kv_raw, "provenance": kv_provenance,
+            "reason": if kv_provenance == "default" { "Format KV par défaut du binaire (f16), non exposé comme calibrable." } else { "Format KV saisi explicitement." }}),
+        json!({"key": "vram_margin", "label": "Marge VRAM", "value": margin_raw, "provenance": margin_provenance,
+            "reason": if margin_provenance == "default" { "Marge par défaut 512 MB." } else { "Marge saisie explicitement dans l'interface." }}),
+        json!({"key": "expert_residency", "label": "Résidence / offload des experts", "value": expert_offload.clone(),
+            "provenance": if expert_offload["provenance"] == "estimated" { "estimated" } else { "unknown" },
+            "reason": "Estimation depuis les tenseurs d'experts et la VRAM libre ; la résidence réelle (slots résidents, offload, swaps) n'est connue qu'après chargement du modèle."}),
+        json!({"key": "expert_cache", "label": "Cache d'experts", "value": {"routing_profile": expert_profile, "cache_ram_mb_default": 4096},
+            "provenance": "default",
+            "reason": "Le cache d'experts utilise le profil de routage existant s'il est présent ; le budget RAM du cache n'est pas exposé dans cette UI et reste au défaut du binaire."}),
+        json!({"key": "calibration", "label": "Profil de calibration", "value": calibration_value,
+            "provenance": if profile_loaded { "calibrated" } else { "default" },
+            "reason": if profile_loaded { "Profil existant chargé pour ce modèle/backend ; ses valeurs mesurées sont marquées « mesurée »." } else { "Aucun profil exploitable : valeurs par défaut utilisées, non calibrées sur cette machine." }}),
+        json!({"key": "calibration_measured", "label": "Mesures du profil (prefill/decode)", "value": measured_value,
+            "provenance": if measured_value.is_null() { "unknown" } else { "measured" },
+            "reason": if measured_value.is_null() { "Aucune mesure disponible (pas de profil chargé)." } else { "Débits mesurés lors de la calibration sur le GPU indiqué par le profil, pas sur le run courant." }}),
+        json!({"key": "trace", "label": "Traces par couche/device", "value": cfg.trace,
+            "provenance": "explicit", "reason": if cfg.trace { "Traces activées : barrières et instrumentation ralentissent le run." } else { "Traces désactivées." }}),
+    ];
+
+    let mut warnings = profile_warnings.clone();
+    if !profile_loaded {
+        warnings.push("Non calibré sur cette machine pour ce modèle/backend : les valeurs par défaut sont utilisées. Lancez `rustingstrata calibrate --model <fichier>` pour mesurer chunk/mtp/short/threads.".into());
+    }
+    if let Err(e) = &support {
+        warnings.push(format!("Architecture non supportée par ce binaire : {e:#}"));
+    }
+    if expert_partial {
+        warnings.push("Modèle multi-shard : le budget experts et le profil de routage sont estimés depuis le premier shard uniquement.".into());
+    }
+    if chunk_provenance == "default" {
+        warnings.push("Chunk non explicite et non calibré : 4096 par défaut ; un prompt long sera découpé en plusieurs chunks.".into());
+    }
+    if cfg.ctx >= 32768 {
+        let c = chunk_value.as_u64().unwrap_or(4096).max(1);
+        warnings.push(format!("Contexte élevé ({} tokens) avec chunk {} : jusqu'à {} chunks de prefill ; vérifier la VRAM/KV et les experts offloadés.", cfg.ctx, chunk_value, (cfg.ctx as u64).div_ceil(c)));
+    }
+    if cfg.trace {
+        warnings.push("Traces activées : les débits ne sont pas comparables à un run non instrumenté.".into());
+    }
+    if profile_loaded {
+        if let Some(gpu) = cal.get("gpu").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            warnings.push(format!("Profil de calibration mesuré sur « {gpu} » (arch {}).", cal.get("arch").and_then(|v| v.as_str()).unwrap_or("?")));
+        }
+    }
+
+    let selected = json!({
+        "model": cfg.model.trim(),
+        "ple": (!cfg.ple.trim().is_empty()).then_some(cfg.ple.trim()),
+        "device": cfg.device.trim(),
+        "backend": explicit_backend,
+        "split": cfg.split.trim(),
+        "chunk": cfg.chunk.trim(),
+        "ctx": cfg.ctx,
+        "kv": kv_raw,
+        "vram_margin": margin_raw,
+        "pp": cfg.pp.trim(),
+        "tg": cfg.tg,
+        "reps": cfg.reps,
+        "trace": cfg.trace,
+    });
+
+    Ok(json!({
+        "schema": "strata.ui.profile.v1",
+        "model": {
+            "path": model_path.display().to_string(),
+            "name": name,
+            "architecture": arch,
+            "size_bytes": file_size,
+            "context_length": ctx_len,
+            "block_count": block_count,
+            "expert_count": expert_count,
+            "tensor_count_first_shard": g.tensors.len(),
+            "split_count": split_count,
+            "supported": support.is_ok(),
+            "support_error": support.err().map(|e| format!("{e:#}")),
+            "n_head": meta_u64(meta, &key("attention.head_count")),
+            "n_head_kv": meta_u64(meta, &key("attention.head_count_kv")),
+            "embedding_length": meta_u64(meta, &key("embedding_length")),
+            "expert_used_count": meta_u64(meta, &key("expert_used_count")),
+            "moe_latent_size": meta_u64(meta, &key("moe_latent_size")),
+            "expert_weights_scale": meta_f32(meta, &key("expert_weights_scale")),
+        },
+        "selection": selected,
+        "profile": {
+            "kind": "calibration",
+            "status": profile_status,
+            "source": profile_source,
+            "origin": profile_origin,
+            "backend": profile_backend,
+            "path": profile_path.display().to_string(),
+            "name": profile_path.file_name().and_then(|s| s.to_str()),
+            "modified_unix": file_mtime_secs(&profile_path),
+            "candidates": candidate_info,
+            "schema": cal.get("schema").cloned().unwrap_or(Json::Null),
+            "arch": cal.get("arch").cloned().unwrap_or(Json::Null),
+            "gpu": cal.get("gpu").cloned().unwrap_or(Json::Null),
+            "bytes": cal.get("bytes").cloned().unwrap_or(Json::Null),
+            "chunk": cal.get("chunk").cloned().unwrap_or(Json::Null),
+            "mtp": cal.get("mtp").cloned().unwrap_or(Json::Null),
+            "short": cal.get("short").cloned().unwrap_or(Json::Null),
+            "threads": cal.get("threads").cloned().unwrap_or(Json::Null),
+            "ctx": cal.get("ctx").cloned().unwrap_or(Json::Null),
+            "best": cal.get("best").cloned().unwrap_or(Json::Null),
+            "measured": cal.get("measured").cloned().unwrap_or(Json::Null),
+            "search": cal.get("search").cloned().unwrap_or(Json::Null),
+            "workloads": cal.get("workloads").cloned().unwrap_or(Json::Null),
+            "split": cal.get("split").cloned().unwrap_or(Json::Null),
+            "warnings": profile_warnings,
+        },
+        "expert_profile": expert_profile,
+        "decisions": decisions,
+        "vram_budget": vram_budget,
+        "expert_offload": expert_offload,
+        "warnings": warnings,
+    }))
+}
+
+fn serve_url() -> String {
+    std::env::var("STRATA_SERVE_URL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "http://127.0.0.1:8080".into())
+}
+
+fn serve_progress_snapshot() -> Json {
+    let base = serve_url();
+    let url = format!("{}/api/stats", base.trim_end_matches('/'));
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_millis(500)))
+        .timeout_global(Some(Duration::from_secs(2)))
+        .http_status_as_error(false)
+        .build().into();
+    match agent.get(&url).call() {
+        Ok(mut resp) => {
+            let status = resp.status().as_u16();
+            let mut body = String::new();
+            if resp.body_mut().as_reader().take(1 << 20).read_to_string(&mut body).is_err() {
+                return json!({"ok": false, "url": url, "error": "lecture de la réponse /api/stats impossible"});
+            }
+            if status >= 400 {
+                return json!({"ok": false, "url": url, "status": status, "error": format!("HTTP {status} de {url}")});
+            }
+            match serde_json::from_str::<Json>(&body) {
+                Ok(v) => {
+                    let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("unknown");
+                    let prompt = v.get("live_prompt").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let read = v.get("live_prompt_read").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let rate = v.get("live_prefill_tok_s").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let chunk = v.get("live_chunk").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let chunks_total = v.get("live_chunks_total").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let chunk_index = v.get("live_chunk_index").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let mut hints = Vec::new();
+                    if chunk > 0 && prompt > chunk { hints.push("prompt_long_decoupe_en_chunks"); }
+                    if chunk == 0 { hints.push("taille_chunk_inconnue"); }
+                    if let Some((hits, misses)) = v.get("experts").and_then(|x| x.as_array()).and_then(|a| {
+                        Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?))
+                    }) {
+                        if misses > 0 && misses >= hits / 4 { hints.push("experts_offloades_ou_manquants"); }
+                    }
+                    if state == "reading" && rate > 0.0 && rate < 100.0 { hints.push("debit_prefill_faible"); }
+                    if state == "reading" && prompt > 0 && read == 0 { hints.push("prefill_demarre_aucun_chunk_termine"); }
+                    json!({
+                        "ok": true, "url": url, "status": status,
+                        "stats": v,
+                        "progress": {
+                            "state": state,
+                            "phase": state,
+                            "prompt": prompt, "read": read,
+                            "percent": if prompt > 0 { Some((read as f64 / prompt as f64 * 100.0).min(100.0)) } else { None },
+                            "chunk": chunk, "chunk_index": chunk_index, "chunks_total": chunks_total,
+                            "rate_tok_s": rate,
+                            "elapsed_s": v.get("live_elapsed_s").cloned().unwrap_or(Json::Null),
+                            "eta_s": v.get("live_eta_s").cloned().unwrap_or(Json::Null),
+                            "decode_tokens": v.get("live_tokens").cloned().unwrap_or(json!(0)),
+                            "hints": hints,
+                        }
+                    })
+                }
+                Err(e) => json!({"ok": false, "url": url, "error": format!("réponse /api/stats non JSON: {e}")}),
+            }
+        }
+        Err(e) => json!({"ok": false, "url": url, "error": format!("serveur OpenAI non joignable: {e}")}),
+    }
 }
 
 fn inspect_one(path: &Path) -> anyhow::Result<Json> {
@@ -639,6 +1105,30 @@ fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<UiState>>, stop: Arc<Atom
                 Err(e) => respond_json(&mut stream, "400 Bad Request", json!({"ok": false, "error": format!("{e:#}")})),
             }
         }
+        ("POST", "/api/profile") => {
+            let cfg: UiConfig = match serde_json::from_slice(&req.body) {
+                Ok(c) => c,
+                Err(e) => { respond_json(&mut stream, "400 Bad Request", json!({"ok": false, "error": format!("invalid config JSON: {e}")})); return; }
+            };
+            let cached = state.lock().unwrap_or_else(|e| e.into_inner()).devices.clone();
+            let devices = match cached {
+                Some(d) => d,
+                None => {
+                    let d = collect_devices();
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.devices = Some(d.clone());
+                    st.touch();
+                    d
+                }
+            };
+            match profile_for_config(&cfg, Some(&devices)) {
+                Ok(profile) => respond_json(&mut stream, "200 OK", json!({"ok": true, "profile": profile})),
+                Err(e) => respond_json(&mut stream, "400 Bad Request", json!({"ok": false, "error": format!("{e:#}")})),
+            }
+        }
+        ("GET", "/api/serve") => {
+            respond_json(&mut stream, "200 OK", serve_progress_snapshot());
+        }
         ("POST", "/api/plan") => {
             let cfg: UiConfig = match serde_json::from_slice(&req.body) {
                 Ok(c) => c,
@@ -646,12 +1136,17 @@ fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<UiState>>, stop: Arc<Atom
             };
             match validate_config(&cfg) {
                 Ok(plan) => {
+                    let devices = {
+                        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.devices.clone()
+                    };
+                    let profile = profile_for_config(&cfg, devices.as_ref()).ok();
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                     st.config = cfg;
                     st.plan = Some(plan.clone());
                     st.touch();
                     drop(st);
-                    respond_json(&mut stream, "200 OK", json!({"ok": true, "plan": plan}));
+                    respond_json(&mut stream, "200 OK", json!({"ok": true, "plan": plan, "profile": profile}));
                 }
                 Err(e) => respond_json(&mut stream, "400 Bad Request", json!({"ok": false, "error": format!("{e:#}")})),
             }
@@ -755,6 +1250,120 @@ mod tests {
         let p = std::env::temp_dir().join(format!("strata-ui-model-{}.gguf", std::process::id()));
         std::fs::write(&p, b"GGUF").unwrap();
         p
+    }
+
+    fn put_gguf_str(b: &mut Vec<u8>, s: &str) {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    }
+
+    fn minimal_model(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("strata-ui-profile-{}-{tag}.gguf", std::process::id()));
+        let mut b = Vec::new();
+        b.extend_from_slice(b"GGUF");
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        let mut kvs: Vec<(&str, u32, Option<&str>, Option<u32>)> = vec![
+            ("general.architecture", 8, Some("qwen4exp"), None),
+            ("general.name", 8, Some("ui-test-model"), None),
+            ("qwen4exp.block_count", 4, None, Some(2)),
+            ("qwen4exp.expert_count", 4, None, Some(4)),
+            ("qwen4exp.expert_used_count", 4, None, Some(2)),
+            ("qwen4exp.context_length", 4, None, Some(4096)),
+            ("qwen4exp.embedding_length", 4, None, Some(64)),
+            ("qwen4exp.attention.head_count", 4, None, Some(4)),
+            ("qwen4exp.attention.head_count_kv", 4, None, Some(2)),
+            ("qwen4exp.moe_latent_size", 4, None, Some(32)),
+        ];
+        b.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for (k, ty, s, u) in kvs.drain(..) {
+            put_gguf_str(&mut b, k);
+            b.extend_from_slice(&ty.to_le_bytes());
+            if let Some(s) = s { put_gguf_str(&mut b, s); }
+            if let Some(u) = u { b.extend_from_slice(&u.to_le_bytes()); }
+        }
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    #[test]
+    fn kv_plan_is_forwarded_when_not_default() {
+        let model = minimal_model("kv");
+        let cfg = UiConfig { model: model.display().to_string(), kv: "q8".into(), label: "ui-kv-test".into(), ..Default::default() };
+        let plan = validate_config(&cfg).unwrap();
+        let kv_pos = plan.args.iter().position(|a| a == "--kv").expect("--kv");
+        assert_eq!(plan.args.get(kv_pos + 1).map(String::as_str), Some("q8"));
+        let default_cfg = UiConfig { model: model.display().to_string(), label: "ui-kv-default".into(), ..Default::default() };
+        assert!(!validate_config(&default_cfg).unwrap().args.contains(&"--kv".into()));
+        let _ = std::fs::remove_file(model);
+    }
+
+    #[test]
+    fn profile_reports_missing_calibration_and_unknown_residency() {
+        let model = minimal_model("missing");
+        let cfg = UiConfig { model: model.display().to_string(), device: "0".into(), chunk: String::new(), ..Default::default() };
+        let p = profile_for_config(&cfg, None).unwrap();
+        assert_eq!(p["schema"], "strata.ui.profile.v1");
+        assert_eq!(p["model"]["architecture"], "qwen4exp");
+        assert_eq!(p["profile"]["status"], "not_found");
+        assert_eq!(p["profile"]["source"], "defaults");
+        let decisions = p["decisions"].as_array().unwrap();
+        let chunk = decisions.iter().find(|d| d["key"] == "chunk").unwrap();
+        assert_eq!(chunk["provenance"], "default");
+        assert_eq!(p["expert_offload"]["provenance"], "unknown");
+        assert!(p["expert_offload"]["actual_resident"].is_null());
+        assert!(p["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("Non calibré")));
+        let _ = std::fs::remove_file(model);
+    }
+
+    #[test]
+    fn profile_reads_existing_calibration_with_measured_values() {
+        let model = minimal_model("loaded");
+        let stem = model.file_stem().unwrap().to_str().unwrap().to_string();
+        let cache = crate::expert_cache::cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+        let profile_path = cache.join(format!("strata-{stem}.json"));
+        let bytes = std::fs::metadata(&model).unwrap().len();
+        let cal = json!({
+            "schema": 2, "arch": "qwen4exp", "gpu": "", "bytes": bytes,
+            "chunk": 512, "mtp": 1, "short": 32, "ctx": 4096,
+            "best": {"chunk": 512, "mtp": 1, "short": 32},
+            "measured": {"prefill_tok_s": 123.4, "decode_tok_s": 56.7},
+            "search": {"samples_used": 6, "score": 1.2, "stop_reason": "converged"},
+            "workloads": [{"pp": 512, "tg": 64, "task": "prose"}]
+        });
+        std::fs::write(&profile_path, cal.to_string()).unwrap();
+        let cfg = UiConfig { model: model.display().to_string(), device: "0".into(), backend: "cuda".into(), chunk: String::new(), ..Default::default() };
+        let p = profile_for_config(&cfg, None).unwrap();
+        assert_eq!(p["profile"]["status"], "loaded");
+        assert_eq!(p["profile"]["source"], "calibration_file");
+        assert_eq!(p["profile"]["origin"], "automatic_calibration");
+        assert_eq!(p["profile"]["measured"]["prefill_tok_s"], 123.4);
+        let decisions = p["decisions"].as_array().unwrap();
+        let chunk = decisions.iter().find(|d| d["key"] == "chunk").unwrap();
+        assert_eq!(chunk["provenance"], "calibrated");
+        assert_eq!(chunk["value"], 512);
+        let _ = std::fs::remove_file(&profile_path);
+        let _ = std::fs::remove_file(model);
+    }
+
+    #[test]
+    fn http_profile_and_plan_expose_profile_without_launching() {
+        let (addr, stop) = spawn_test_server();
+        let model = minimal_model("http");
+        let body = json!({"model": model.display().to_string(), "device": "1:hip,0:cuda", "pp": "512,4096", "label": "ui-profile-http"}).to_string();
+        let profile = http(addr, &format!("POST /api/profile HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body));
+        assert!(profile.starts_with("HTTP/1.1 200 OK"), "{profile}");
+        assert!(profile.contains("\"schema\":\"strata.ui.profile.v1\""), "{profile}");
+        assert!(profile.contains("\"decisions\""), "{profile}");
+        let plan = http(addr, &format!("POST /api/plan HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body));
+        assert!(plan.starts_with("HTTP/1.1 200 OK"), "{plan}");
+        assert!(plan.contains("\"profile\":{"), "{plan}");
+        let serve = http(addr, "GET /api/serve HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        assert!(serve.starts_with("HTTP/1.1 200 OK"), "{serve}");
+        assert!(serve.contains("\"progress\"") || serve.contains("\"error\""), "{serve}");
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_file(model);
     }
 
     #[test]

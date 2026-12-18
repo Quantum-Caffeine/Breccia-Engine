@@ -34,13 +34,78 @@ ephemeral port; `--open` asks the default browser to open the URL.
 - `GET /api/models?dir=...` — optional `.gguf` listing from `--models-dir` or a requested folder.
 - `POST /api/inspect` — reads GGUF headers for `{ "model": "...", "ple": "..." }` (architecture, context, blocks,
   embedding length, tensor count, PLE/MTP markers). No weights are loaded.
-- `POST /api/plan` — validates the UI configuration and returns the plan; no child is spawned.
+- `POST /api/profile` — same configuration object as `/api/plan`; returns the structured
+  **Configuration et optimisation** report (`strata.ui.profile.v1`) described below. It reads the GGUF header, the
+  calibration profile file and the cached device inventory; it never loads weights or opens a GPU runtime.
+- `POST /api/plan` — validates the UI configuration and returns the plan plus the same `profile` object when it
+  can be built; no child is spawned.
+- `GET /api/serve` — optional proxy to the local OpenAI-compatible server's `GET /api/stats` (base URL from
+  `STRATA_SERVE_URL`, default `http://127.0.0.1:8080`). Returns `{ok, url, stats, progress}` or an explicit error
+  when the server is not running. It does not start any computation.
 - `POST /api/launch` — validates and starts `rustingstrata bench`; returns the PID and plan. Refused with 409 while a
   job is running.
 - `POST /api/stop` — kills the running child.
 - `GET /api/state` — current snapshot (status, logs, progress events, recent trace events, result JSON, paths).
 - `GET /api/events` — Server-Sent Events stream (`event: state`, JSON snapshot); the page also falls back to polling
   `/api/state` if EventSource is unavailable.
+
+## Configuration and optimisation panel (`strata.ui.profile.v1`)
+
+The **Configuration et optimisation** section shows, for the selected model and configuration:
+
+- **Model**: path, name, architecture, size, block/expert counts, first-shard tensor count, split count, and
+  whether `ModelConfig::from_gguf` accepts the architecture.
+- **Calibration profile**: status (`loaded`, `not_found`, `invalid`, `mismatch_bytes`, `mismatch_gpu`), source
+  (`calibration_file` or `defaults`), origin (`automatic_calibration` when `search`/`measured` are present,
+  `existing_profile` otherwise, `none` when absent), path, name, modification time (`modified_unix`), backend,
+  candidate paths and the profile fields (`schema`, `arch`, `gpu`, `bytes`, `chunk`, `mtp`, `short`, `threads`,
+  `ctx`, `best`, `measured`, `search`, `workloads`, `split`).
+- **Expert routing profile**: path/status/date/size of `profile-<arch>-<layers>x<experts>-<tensors>.f32` when
+  present; its counters are not parsed by the UI. For multi-shard models the name is marked `path_estimated`.
+- **Decisions** (`decisions[]`): `{ key, label, value, provenance, reason, warning? }` for backend per device,
+  split, chunk, ctx, KV format, VRAM margin, expert residency/offload, expert cache, calibration and traces.
+- **VRAM budget** (`vram_budget[]`): per-device free/total VRAM from the inventory, requested margin, estimated
+  dense bytes and available bytes for experts. Multi-device or missing-inventory cases stay `null` / `unknown`
+  instead of being guessed.
+- **Expert offload** (`expert_offload`): first-shard expert tensor bytes/count, `partial`, estimated resident and
+  offloaded bytes, and `actual_resident: null` because the real slot placement is only known after a load.
+- **Warnings**: non-calibrated defaults, unsupported architecture, multi-shard partial estimates, default chunk,
+  high context, trace instrumentation, GPU mismatch.
+
+Provenance labels are deliberately explicit:
+
+| Provenance | Meaning |
+|---|---|
+| `measured` | A value measured by a calibration/profile (shown under `profile.measured`). |
+| `calibrated` | A value read from an existing calibration file (for example `chunk` or calibrated split). |
+| `explicit` | A value supplied by the user in the UI/CLI (`--device`, `--chunk`, `--split`, `--kv`, margin, ctx). |
+| `default` | A binary/UI default, not measured on this machine (for example 4096 chunk, 512 MB margin, f16 KV). |
+| `estimated` | A derived pre-load estimate (VRAM budget, expert residency/offload). |
+| `unknown` | Not determinable before loading or with the available inventory; shown as `null`/unknown. |
+
+The UI never presents an estimate as a measurement. In particular, `actual_resident` is `null` before a load,
+and a multi-shard expert total is `null` with `partial: true` because `/api/profile` reads only the first shard's
+header.
+
+## Server request progress
+
+`GET /api/stats` now also exposes, for the current server request:
+
+- `live_chunk`, `live_chunk_index` (1-based), `live_chunks_total`;
+- `live_elapsed_s`, `live_eta_s`;
+- the existing `state` (`reading`/`generating`), `live_prompt`, `live_prompt_read`, `live_prefill_tok_s` and
+  `live_tokens`.
+
+`serve` logs a periodic line while a request runs (default every 5 s, configurable with
+`STRATA_SERVE_PROGRESS_INTERVAL` seconds):
+
+```text
+serve progress: phase=reading model=... ctx=... chunk=4096 chunk_index=3/12 read=.../... rate=... tok/s elapsed=...s eta=...s decode_tokens=0 req_elapsed=...s experts=Some((...)) reason=prompt_multi_chunk,experts_offloaded_or_missing
+```
+
+The UI's server panel polls `GET /api/serve` and combines these hints with the calibration warnings from the
+profile panel (for example "non calibré", large ctx/chunk, offloaded experts). The OpenAI server's `serve` loop
+itself is unchanged; the progress reader only observes `Stats`.
 
 ## Live progress and traces
 
